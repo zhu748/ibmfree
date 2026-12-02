@@ -107,6 +107,7 @@ test_ambiguous_config() {
 }
 
 test_three_inputs() {
+  PROXY_MODE=3
   PUBLIC_DOMAIN=""
   TUNNEL_TOKEN_FILE=""
   collect_configuration <<<'11111111-1111-4111-8111-111111111111
@@ -859,6 +860,14 @@ test_vless_reinstall() {
   assert_equal "$VLESS_DECRYPTION" "$old_key"
   assert_equal "$VLESS_AUTH" x25519
   prepare_vless_encryption
+  PROXY_MODE=2
+  collect_configuration </dev/null
+  assert_equal "$PROXY_MODE" vless-ws-encryption
+  assert_equal "$VLESS_DECRYPTION" "$old_key"
+  render_core_configuration "$CONFIG_PATH"
+  PROXY_MODE=""
+  collect_configuration </dev/null
+  assert_equal "$PROXY_MODE" vless-ws-encryption
 }
 
 test_vless_missing_or_mismatched_keys() {
@@ -973,7 +982,7 @@ test_management_bundle() {
   printf 'previous managed template\n' >"${MANAGER_DIR}/templates/sing-box.json.tpl"
   printf 'user template\n' >"${MANAGER_DIR}/templates/custom.conf"
   install_management
-  [[ ! -e ${MANAGER_DIR}/templates/sing-box.json.tpl ]] || fail 'retired template still installed'
+  cmp "${MANAGER_DIR}/templates/sing-box.json.tpl" "${TEMPLATE_DIR}/sing-box.json.tpl"
   assert_equal "$(<"${MANAGER_DIR}/templates/custom.conf")" 'user template'
   check_manager_destination
 }
@@ -1046,9 +1055,12 @@ test_management_legacy_configuration() {
   assert_equal "$WS_PATH" /existing/0123456789abcdef
   assert_equal "$SING_BOX_PORT" 24567
   assert_equal "$ORIGIN_PORT" 8001
+  PROXY_MODE=vless-xhttp-encryption
   render_core_configuration "$CONFIG_PATH"
   assert_equal "$(installed_proxy_mode)" vless-xhttp
+  PROXY_MODE=""
   collect_configuration </dev/null
+  assert_equal "$PROXY_MODE" vless-xhttp-encryption
   assert_equal "$VLESS_AUTH" mlkem768
   assert_equal "$CUSTOM_UUID" 22222222-2222-4222-8222-222222222222
 
@@ -1214,7 +1226,7 @@ test_management_install_overrides() {
   installed_proxy_mode() { [[ -f ${TEST_ROOT}/locked ]] || fail 'read before lock'; printf vless-xhttp-encryption; }
   main() {
     collect_configuration </dev/null
-    assert_equal "$PROXY_MODE" ""
+    assert_equal "$PROXY_MODE" vless-xhttp-encryption
     assert_equal "$WS_PATH" /new-path/0123456789abcdef
     assert_equal "$SING_BOX_PORT" 25001
     assert_equal "$ORIGIN_PORT" 9090
@@ -1290,12 +1302,14 @@ WORKER
 }
 
 test_manager_cli_arguments() {
+  validate_manager_arguments install 1
+  validate_manager_arguments install 2
   validate_manager_arguments install 3
   validate_manager_arguments site '/some path/index.html'
   validate_manager_arguments uninstall --yes
   local args
   local -a parts
-  for args in 'install 1' 'install 2' 'install 3 extra' 'install invalid' 'uninstall --yes extra' 'uninstall --force' 'restart extra' 'help extra' 'status extra' 'unknown'; do
+  for args in 'install 4' 'install vless-xhttp' 'install 3 extra' 'install invalid' 'uninstall --yes extra' 'uninstall --force' 'restart extra' 'help extra' 'status extra' 'unknown'; do
     read -r -a parts <<<"$args"
     if (validate_manager_arguments "${parts[@]}") >"${TEST_ROOT}/error" 2>&1; then fail 'unexpected arguments accepted'; fi
   done

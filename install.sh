@@ -3,6 +3,7 @@
 set -Eeuo pipefail
 umask 077
 
+readonly SING_BOX_VERSION="1.13.19"
 readonly XRAY_VERSION="26.11.9"
 readonly CLOUDFLARED_VERSION="2026.8.2"
 readonly CLOUDFLARED_RELEASE_TAG="cloudflared-${CLOUDFLARED_VERSION}-s390x"
@@ -29,11 +30,10 @@ readonly SYSTEMD_DIR="/etc/systemd/system"
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly TEMPLATE_DIR="${SCRIPT_DIR}/templates"
 readonly -a MANAGED_TEMPLATES=(
-  xray.json.tpl nginx-tunnel.conf.tpl nginx-direct.conf.tpl
-  nginx-xhttp-location.conf.tpl edge-router.service.tpl
+  sing-box.json.tpl xray.json.tpl xray-ws.json.tpl nginx-tunnel.conf.tpl nginx-direct.conf.tpl
+  nginx-ws-location.conf.tpl nginx-xhttp-location.conf.tpl edge-router.service.tpl
   edge-tunnel.service.tpl index.html fczd-command.tpl
 )
-readonly -a RETIRED_TEMPLATES=(sing-box.json.tpl nginx-ws-location.conf.tpl)
 
 COLOR_RED='\033[0;31m'
 COLOR_GREEN='\033[0;32m'
@@ -308,6 +308,23 @@ choose_internal_port() {
   die "无法选择空闲的内部端口。"
 }
 
+detect_arch() {
+  case "$(uname -m)" in
+    x86_64 | amd64)
+      printf '%s %s\n' "amd64" "ef88a9e577d474210867bd708933d042e9b70106529df2656182c9db90106aa1"
+      ;;
+    aarch64 | arm64)
+      printf '%s %s\n' "arm64" "7fe3597a95a3c5ad67477b1d7653b9ce097e0be7c676758eba1fcf558f353d57"
+      ;;
+    s390x | s390)
+      printf '%s %s\n' "s390x" "23843202066901798b1df4a136a9c275f82e2ac3f27f24e82604206bcfd717b0"
+      ;;
+    *)
+      die "不支持的系统架构: $(uname -m)"
+      ;;
+  esac
+}
+
 detect_xray_arch() {
   case "$(uname -m)" in
     x86_64 | amd64)
@@ -472,6 +489,19 @@ read_json_number() {
     sed -E 's/^[^:]+:[[:space:]]*//' || true
 }
 
+parse_proxy_mode() {
+  case "${1,,}" in
+    1 | vmess-ws) printf vmess-ws ;;
+    2 | vless-ws-encryption) printf vless-ws-encryption ;;
+    3 | vless-xhttp-encryption) printf vless-xhttp-encryption ;;
+    *) return 1 ;;
+  esac
+}
+
+uses_websocket() {
+  [[ $PROXY_MODE == vmess-ws || $PROXY_MODE == vless-ws-encryption ]]
+}
+
 collect_configuration() {
   local existing_path=""
   local existing_port=""
@@ -479,25 +509,20 @@ collect_configuration() {
   local generated_uuid=""
   local tunnel_token=""
   local existing_mode="" existing_decryption="none"
-  local existing_protocols=""
   local existing_auth=""
+  local default_mode
 
   if [[ -e $CONFIG_PATH || -L $CONFIG_PATH ]]; then
     [[ -r $CONFIG_PATH && -s $CONFIG_PATH ]] || die "现有配置为空或不可读，已停止以保留原连接参数: ${CONFIG_PATH}"
-    existing_uuid=$(read_json_string "$CONFIG_PATH" uuid)
+    existing_mode=$(installed_proxy_mode) || die "无法识别现有代理配置: ${CONFIG_PATH}"
     existing_path=$(read_json_string "$CONFIG_PATH" path)
-    existing_port=$(read_json_number "$CONFIG_PATH" listen_port)
-    existing_protocols=$(read_json_string "$CONFIG_PATH" protocol)
-    if [[ -z $existing_uuid && ${existing_protocols%%$'\n'*} == vless ]]; then
-      [[ $(read_json_string "$CONFIG_PATH" network) == xhttp ]] || die "现有 VLESS 配置不是本安装器支持的 XHTTP 配置。"
+    if [[ $existing_mode == vmess-ws ]]; then
+      existing_uuid=$(read_json_string "$CONFIG_PATH" uuid)
+      existing_port=$(read_json_number "$CONFIG_PATH" listen_port)
+    else
       existing_uuid=$(read_json_string "$CONFIG_PATH" id)
       existing_port=$(read_json_number "$CONFIG_PATH" port)
       existing_decryption=$(read_json_string "$CONFIG_PATH" decryption)
-      [[ -n $existing_decryption && $existing_decryption != *$'\n'* ]] || die "无法读取现有 VLESS 加密设置。"
-      existing_mode=vless-xhttp
-      [[ $existing_decryption == none ]] || existing_mode=vless-xhttp-encryption
-    else
-      existing_mode=vmess-ws
     fi
 
     validate_uuid "$existing_uuid" && validate_ws_path "$existing_path" && validate_port "$existing_port" || \
@@ -517,26 +542,35 @@ collect_configuration() {
     fi
   fi
 
+  if [[ -z $PROXY_MODE ]]; then
+    default_mode=$(parse_proxy_mode "$existing_mode") || default_mode=vless-xhttp-encryption
+    info "代理方案：1) VMess + WSS  2) VLESS + WSS + ENC  3) VLESS + XHTTP + TLS + ENC"
+    read_value PROXY_MODE "选择代理方案（1/2/3）" "$default_mode"
+  fi
+  PROXY_MODE=$(parse_proxy_mode "$PROXY_MODE") || die "代理方案只能选 1、2 或 3。"
+
   VLESS_DECRYPTION=none
   VLESS_ENCRYPTION=none
-  if [[ -e $ENCRYPTION_PATH || -L $ENCRYPTION_PATH ]]; then
-    [[ -r $ENCRYPTION_PATH && -s $ENCRYPTION_PATH ]] || die "VLESS 密钥文件为空或不可读。"
-    VLESS_DECRYPTION=$(read_json_string "$ENCRYPTION_PATH" decryption)
-    VLESS_ENCRYPTION=$(read_json_string "$ENCRYPTION_PATH" encryption)
-    validate_vless_keys || die "VLESS 密钥文件无效，已停止以避免更换现有密钥。"
-    existing_auth=$(vless_keys_auth)
+  if [[ $PROXY_MODE != vmess-ws ]]; then
+    if [[ -e $ENCRYPTION_PATH || -L $ENCRYPTION_PATH ]]; then
+      [[ -r $ENCRYPTION_PATH && -s $ENCRYPTION_PATH ]] || die "VLESS 密钥文件为空或不可读。"
+      VLESS_DECRYPTION=$(read_json_string "$ENCRYPTION_PATH" decryption)
+      VLESS_ENCRYPTION=$(read_json_string "$ENCRYPTION_PATH" encryption)
+      validate_vless_keys || die "VLESS 密钥文件无效，已停止以避免更换现有密钥。"
+      existing_auth=$(vless_keys_auth)
+    fi
+    if [[ $existing_decryption != none && $VLESS_DECRYPTION != "$existing_decryption" ]]; then
+      die "现有加密配置与 ${ENCRYPTION_PATH} 不匹配。请恢复原密钥文件。"
+    fi
+    VLESS_AUTH=${existing_auth:-mlkem768}
+    case "${VLESS_AUTH_REQUESTED,,}" in
+      '' | "$VLESS_AUTH") ;;
+      pq) [[ $VLESS_AUTH == mlkem768 ]] || die "现有密钥使用 ${VLESS_AUTH} 认证。请沿用现有认证。" ;;
+      *) die "此安装使用 ${VLESS_AUTH} 认证，VLESS_AUTH 设置与之不一致。" ;;
+    esac
   fi
-  if [[ $existing_mode == vless-xhttp-encryption && $VLESS_DECRYPTION != "$existing_decryption" ]]; then
-    die "现有加密配置与 ${ENCRYPTION_PATH} 不匹配。请恢复原密钥文件。"
-  fi
-  VLESS_AUTH=${existing_auth:-mlkem768}
-  case "${VLESS_AUTH_REQUESTED,,}" in
-    '' | "$VLESS_AUTH") ;;
-    pq) [[ $VLESS_AUTH == mlkem768 ]] || die "现有密钥使用 ${VLESS_AUTH} 认证。请沿用现有认证。" ;;
-    *) die "此安装使用 ${VLESS_AUTH} 认证，VLESS_AUTH 设置与之不一致。" ;;
-  esac
-  if [[ $existing_mode == vmess-ws || $existing_mode == vless-xhttp ]]; then
-    info "将旧配置升级为加密 XHTTP，请在安装后导入新的客户端链接。"
+  if [[ -n $existing_mode && $existing_mode != "$PROXY_MODE" ]]; then
+    info "切换代理方案后，请导入新的客户端链接。"
   fi
 
   if [[ -z "$CUSTOM_UUID" ]]; then
@@ -787,6 +821,32 @@ install_managed_file() (
   mv --force --no-target-directory -- "${stage_dir}/payload" "$destination"
 )
 
+install_sing_box() {
+  local arch expected_hash actual_hash archive extract_dir source_bin url
+
+  read -r arch expected_hash < <(detect_arch)
+  TEMP_DIR=${TEMP_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/edge-install.XXXXXXXX")}
+  archive="${TEMP_DIR}/sing-box.tar.gz"
+  extract_dir="${TEMP_DIR}/extract"
+  url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-${arch}.tar.gz"
+
+  info "下载 sing-box ${SING_BOX_VERSION} 官方 ${arch} 发布包……"
+  download_file "$url" "$archive"
+  actual_hash=$(sha256_file "$archive")
+  [[ ${actual_hash,,} == "$expected_hash" ]] || \
+    die "sing-box 校验失败。期望 ${expected_hash}，实际 ${actual_hash}。"
+
+  mkdir -p "$extract_dir"
+  tar -xzf "$archive" -C "$extract_dir"
+  source_bin="${extract_dir}/sing-box-${SING_BOX_VERSION}-linux-${arch}/sing-box"
+  [[ -f $source_bin ]] || die "发布包结构不符合预期。"
+
+  install -d -m 0755 "$(dirname "$CORE_BIN")"
+  backup_file "$CORE_BIN"
+  install_managed_file root root 0755 "$source_bin" "$CORE_BIN"
+  success "sing-box 官方发布包校验并安装完成。"
+}
+
 install_xray() {
   local arch expected_hash archive extract_dir
   read -r arch expected_hash < <(detect_xray_arch)
@@ -838,17 +898,32 @@ prepare_vless_encryption() {
 }
 
 render_core_configuration() {
-  render_file "${TEMPLATE_DIR}/xray.json.tpl" "$1"
+  local config_template
+  case $PROXY_MODE in
+    vmess-ws) config_template=sing-box.json.tpl ;;
+    vless-ws-encryption) config_template=xray-ws.json.tpl ;;
+    vless-xhttp-encryption) config_template=xray.json.tpl ;;
+    *) die "无法生成当前代理方案的配置。" ;;
+  esac
+  render_file "${TEMPLATE_DIR}/${config_template}" "$1"
 }
 
 check_core_configuration() {
-  "$CORE_BIN" run -test -config "$1"
+  if [[ $PROXY_MODE == vmess-ws ]]; then
+    "$CORE_BIN" check -c "$1"
+  else
+    "$CORE_BIN" run -test -config "$1"
+  fi
 }
 
 render_file() {
   local template=$1
   local destination=$2
-  awk -v fragment="${TEMPLATE_DIR}/nginx-xhttp-location.conf.tpl" '
+  local location_template=nginx-xhttp-location.conf.tpl
+  local core_args="run -config"
+  if uses_websocket; then location_template=nginx-ws-location.conf.tpl; fi
+  if [[ $PROXY_MODE == vmess-ws ]]; then core_args="run -c"; fi
+  awk -v fragment="${TEMPLATE_DIR}/${location_template}" '
     /\{\{PROXY_LOCATION\}\}/ {
       while ((result = getline line < fragment) > 0) print line
       if (result < 0) exit 1
@@ -866,6 +941,7 @@ render_file() {
     -e "s|{{TLS_CERT_PATH}}|${TLS_CERT_PATH}|g" \
     -e "s|{{TLS_KEY_PATH}}|${TLS_KEY_PATH}|g" \
     -e "s|{{CORE_BIN}}|${CORE_BIN}|g" \
+    -e "s|{{CORE_EXEC_ARGS}}|${core_args}|g" \
     -e "s|{{VLESS_DECRYPTION}}|${VLESS_DECRYPTION}|g" \
     -e "s|{{CONFIG_PATH}}|${CONFIG_PATH}|g" \
     -e "s|{{MANAGER_DIR}}|${MANAGER_DIR}|g" \
@@ -924,10 +1000,12 @@ write_configuration() {
   install -d -o root -g root -m 0755 "$SITE_ROOT"
   install -d -o root -g root -m 0755 "$(dirname "$NGINX_CONFIG")"
 
-  validate_vless_keys || die "VLESS Encryption 密钥未准备好。"
-  printf '{"decryption":"%s","encryption":"%s"}\n' "$VLESS_DECRYPTION" "$VLESS_ENCRYPTION" >"${TEMP_DIR}/vless-keys.json"
-  backup_file "$ENCRYPTION_PATH"
-  install_managed_file root root 0600 "${TEMP_DIR}/vless-keys.json" "$ENCRYPTION_PATH"
+  if [[ $PROXY_MODE != vmess-ws ]]; then
+    validate_vless_keys || die "VLESS Encryption 密钥未准备好。"
+    printf '{"decryption":"%s","encryption":"%s"}\n' "$VLESS_DECRYPTION" "$VLESS_ENCRYPTION" >"${TEMP_DIR}/vless-keys.json"
+    backup_file "$ENCRYPTION_PATH"
+    install_managed_file root root 0600 "${TEMP_DIR}/vless-keys.json" "$ENCRYPTION_PATH"
+  fi
 
   backup_file "$CONFIG_PATH"
   backup_file "$NGINX_CONFIG"
@@ -938,8 +1016,8 @@ write_configuration() {
   install_managed_file root root 0644 "$rendered_site" "${SITE_ROOT}/index.html"
   install_managed_file root root 0644 "$rendered_service" "${SYSTEMD_DIR}/${SERVICE_NAME}.service"
 
-  printf '{"proxy_mode":"vless-xhttp-encryption","deploy_mode":"%s","public_domain":"%s","origin_port":%s,"tunnel_protocol":"%s","client_address":"%s"}\n' \
-    "$DEPLOY_MODE" "$PUBLIC_DOMAIN" "$ORIGIN_PORT" "$TUNNEL_PROTOCOL" "$CLIENT_ADDRESS" >"${TEMP_DIR}/install-state.json"
+  printf '{"proxy_mode":"%s","deploy_mode":"%s","public_domain":"%s","origin_port":%s,"tunnel_protocol":"%s","client_address":"%s"}\n' \
+    "$PROXY_MODE" "$DEPLOY_MODE" "$PUBLIC_DOMAIN" "$ORIGIN_PORT" "$TUNNEL_PROTOCOL" "$CLIENT_ADDRESS" >"${TEMP_DIR}/install-state.json"
   backup_file "$STATE_PATH"
   install_managed_file root root 0600 "${TEMP_DIR}/install-state.json" "$STATE_PATH"
 
@@ -981,12 +1059,6 @@ install_management() {
     backup_file "${MANAGER_DIR}/templates/${name}"
     install_managed_file root root 0644 "${TEMPLATE_DIR}/${name}" "${MANAGER_DIR}/templates/${name}"
   done
-  for name in "${RETIRED_TEMPLATES[@]}"; do
-    if [[ -e ${MANAGER_DIR}/templates/$name || -L ${MANAGER_DIR}/templates/$name ]]; then
-      backup_file "${MANAGER_DIR}/templates/${name}"
-      rm -f -- "${MANAGER_DIR}/templates/${name}"
-    fi
-  done
   backup_file "${MANAGER_DIR}/.fczd-managed"
   printf 'ibmfree-fczd-v1\n' >"${TEMP_DIR}/manager.marker"
   install_managed_file root root 0644 "${TEMP_DIR}/manager.marker" "${MANAGER_DIR}/.fczd-managed"
@@ -997,8 +1069,17 @@ install_management() {
 }
 
 write_client_link() {
-  local client_uri address=${CLIENT_ADDRESS:-$PUBLIC_DOMAIN}
-  client_uri="vless://${CUSTOM_UUID}@${address}:443?encryption=${VLESS_ENCRYPTION}&security=tls&sni=${PUBLIC_DOMAIN}&fp=chrome&type=xhttp&host=${PUBLIC_DOMAIN}&path=${WS_PATH//\//%2F}&mode=auto#${PUBLIC_DOMAIN}"
+  local client_uri client_json address=${CLIENT_ADDRESS:-$PUBLIC_DOMAIN}
+  local transport=xhttp mode_parameter='&mode=auto'
+  if [[ $PROXY_MODE == vmess-ws ]]; then
+    client_json=$(printf \
+      '{"v":"2","ps":"%s","add":"%s","port":"443","id":"%s","aid":"0","scy":"auto","net":"ws","type":"none","host":"%s","path":"%s","tls":"tls","sni":"%s","fp":"chrome"}' \
+      "$PUBLIC_DOMAIN" "$address" "$CUSTOM_UUID" "$PUBLIC_DOMAIN" "$WS_PATH" "$PUBLIC_DOMAIN")
+    client_uri="vmess://$(printf '%s' "$client_json" | base64 | tr -d '\r\n')"
+  else
+    if uses_websocket; then transport=ws mode_parameter=""; fi
+    client_uri="vless://${CUSTOM_UUID}@${address}:443?encryption=${VLESS_ENCRYPTION}&security=tls&sni=${PUBLIC_DOMAIN}&fp=chrome&type=${transport}&host=${PUBLIC_DOMAIN}&path=${WS_PATH//\//%2F}${mode_parameter}#${PUBLIC_DOMAIN}"
+  fi
   backup_file "$CLIENT_PATH"
   printf '%s\n' "$client_uri" | install_managed_file root root 0600 /dev/stdin "$CLIENT_PATH"
 }
@@ -1019,17 +1100,42 @@ local_http_request() {
   fi
 }
 
+check_local_websocket() {
+  local headers curl_status=0
+  headers=$(local_http_request "$WS_PATH" --dump-header - \
+    --header 'Connection: Upgrade' --header 'Upgrade: websocket' \
+    --header 'Sec-WebSocket-Version: 13' \
+    --header 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==') || curl_status=$?
+
+  # curl can time out with a valid open WebSocket.
+  ((curl_status == 0 || curl_status == 28)) &&
+    grep -Eiq '^HTTP/1\.1 101([[:space:]]|$)' <<<"$headers" &&
+    grep -Eiq '^Upgrade:[[:space:]]*websocket[[:space:]]*$' <<<"$headers" &&
+    grep -Eiq '^Connection:[[:space:]]*([^,]+,[[:space:]]*)*upgrade([[:space:]]*,|[[:space:]]*$)' <<<"$headers" &&
+    awk -F ':' '
+      tolower($1) == "sec-websocket-accept" {
+        gsub(/^[ \t]+|[ \t\r]+$/, "", $2)
+        if (NF == 2 && $2 == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") valid = 1
+      }
+      END { exit !valid }
+    ' <<<"$headers"
+}
+
 check_local_site() {
   local attempt status=""
   for attempt in 1 2 3 4 5; do
     status=$(local_http_request / --write-out '%{http_code}') || status="000"
     if [[ $status == "200" ]]; then
-      # A packet-up POST checks the local nginx-to-Xray route.
-      status=$(local_http_request "${WS_PATH}/$(generate_uuid)/0" \
-        --request POST --data-binary '' \
-        --header "Referer: https://${PUBLIC_DOMAIN}/?x_padding=$(printf '%100s' '' | tr ' ' X)" \
-        --write-out '%{http_code}') || status="000"
-      [[ $status != 200 ]] || return 0
+      if uses_websocket; then
+        if check_local_websocket; then return 0; fi
+        status="WebSocket 握手失败"
+      else
+        status=$(local_http_request "${WS_PATH}/$(generate_uuid)/0" \
+          --request POST --data-binary '' \
+          --header "Referer: https://${PUBLIC_DOMAIN}/?x_padding=$(printf '%100s' '' | tr ' ' X)" \
+          --write-out '%{http_code}') || status="000"
+        [[ $status != 200 ]] || return 0
+      fi
     fi
     ((attempt == 5)) || sleep 1
   done
@@ -1123,7 +1229,8 @@ show_summary() {
   if [[ -n $BACKUP_DIR ]]; then
     printf '  本次备份: %s（仅 root 可读；paths.tsv 记录原路径）\n' "$BACKUP_DIR"
   fi
-  printf '  代理方案: VLESS + XHTTP + Encryption (%s)\n' "$VLESS_AUTH"
+  printf '  代理方案: %s\n' "$PROXY_MODE"
+  if [[ $PROXY_MODE != vmess-ws ]]; then printf '  ENC 认证: %s\n' "$VLESS_AUTH"; fi
   printf '  代理路径: %s…%s\n' "${WS_PATH:0:12}" "${WS_PATH: -4}"
   printf '\n%b\n' "${COLOR_GREEN}客户端链接:${COLOR_RESET}"
   cat "$CLIENT_PATH"
@@ -1134,18 +1241,24 @@ show_summary() {
   else
     warn "direct 模式请确保域名已解析到本机，并仅开放必要的 443/TCP 入站。"
   fi
-  warn "已验证本地 XHTTP 链路。请导入链接确认公网连接和加密认证。"
+  warn "已验证本地代理链路。请导入链接确认公网连接。"
 }
 
 installed_proxy_mode() {
-  local protocols decryption
+  local protocols network decryption
   [[ -s $CONFIG_PATH ]] || return 1
   protocols=$(read_json_string "$CONFIG_PATH" protocol)
   if [[ ${protocols%%$'\n'*} == vless ]]; then
-    [[ $(read_json_string "$CONFIG_PATH" network) == xhttp ]] || return 1
+    network=$(read_json_string "$CONFIG_PATH" network)
+    [[ $network == xhttp || $network == ws ]] || return 1
     decryption=$(read_json_string "$CONFIG_PATH" decryption)
     [[ -n $decryption && $decryption != *$'\n'* ]] || return 1
-    if [[ $decryption == none ]]; then printf 'vless-xhttp'; else printf 'vless-xhttp-encryption'; fi
+    if [[ $decryption == none ]]; then
+      [[ $network == xhttp ]] || return 1
+      printf 'vless-xhttp'
+    else
+      printf 'vless-%s-encryption' "$network"
+    fi
   elif validate_uuid "$(read_json_string "$CONFIG_PATH" uuid)"; then
     printf 'vmess-ws'
   else
@@ -1179,8 +1292,7 @@ installed_origin_port() {
 }
 
 load_management_configuration() {
-  local profile
-  profile=$(installed_proxy_mode) || die "没有可识别的已安装配置，请先安装或检查 ${CONFIG_PATH}。"
+  PROXY_MODE=$(installed_proxy_mode) || die "没有可识别的已安装配置，请先安装或检查 ${CONFIG_PATH}。"
   DEPLOY_MODE=$(installed_deploy_mode) || die "无法识别部署模式，请检查本项目 Nginx 配置。"
   if [[ -z $PUBLIC_DOMAIN ]]; then
     PUBLIC_DOMAIN=$(read_json_string "$STATE_PATH" public_domain)
@@ -1189,7 +1301,7 @@ load_management_configuration() {
     fi
   fi
   WS_PATH=$(read_json_string "$CONFIG_PATH" path)
-  if [[ $profile == vmess-ws ]]; then
+  if [[ $PROXY_MODE == vmess-ws ]]; then
     SING_BOX_PORT=$(read_json_number "$CONFIG_PATH" listen_port)
   else
     SING_BOX_PORT=$(read_json_number "$CONFIG_PATH" port)
@@ -1224,6 +1336,7 @@ list_installed() {
 }
 
 manage_install() {
+  local requested_mode=${1:-$PROXY_MODE}
   local requested_path=$WS_PATH requested_core_port=$SING_BOX_PORT
   preflight_environment
   acquire_install_lock
@@ -1241,7 +1354,7 @@ manage_install() {
       if [[ -z $TLS_KEY_FILE && -s $TLS_KEY_PATH ]]; then TLS_KEY_FILE=$TLS_KEY_PATH; fi
     fi
   fi
-  PROXY_MODE=${1:-$PROXY_MODE}
+  PROXY_MODE=$requested_mode
   main
 }
 
@@ -1310,7 +1423,7 @@ uninstall_deployment() {
   acquire_install_lock
   check_manager_destination
   capture_service_state
-  for name in "${MANAGED_TEMPLATES[@]}" "${RETIRED_TEMPLATES[@]}"; do targets+=("${MANAGER_DIR}/templates/${name}"); done
+  for name in "${MANAGED_TEMPLATES[@]}"; do targets+=("${MANAGER_DIR}/templates/${name}"); done
   # Snapshot every managed file before stopping anything. The normal EXIT/signal
   # rollback restores files and service states if a removal/reload fails.
   for target in "${targets[@]}"; do backup_file "$target"; done
@@ -1335,7 +1448,7 @@ uninstall_deployment() {
 manager_menu() {
   local choice command
   while true; do
-    printf '\nFCZD 管理菜单\n1) 安装 / 升级加密 XHTTP\n2) 列出已安装\n3) 服务状态\n4) 重启\n5) 停止\n6) 启动\n7) 检查配置与本地链路\n8) 显示客户端链接\n9) 更换网站首页\n10) 卸载\n0) 退出\n'
+    printf '\nFCZD 管理菜单\n1) 安装 / 切换代理方案\n2) 列出已安装\n3) 服务状态\n4) 重启\n5) 停止\n6) 启动\n7) 检查配置与本地链路\n8) 显示客户端链接\n9) 更换网站首页\n10) 卸载\n0) 退出\n'
     choice=""
     read_value choice "请选择" 0
     case $choice in
@@ -1356,10 +1469,8 @@ validate_manager_arguments() {
   (($# == 0)) || shift
   case $action in
     install)
-      (($# <= 1)) || die "用法: fczd install"
-      if (($#)); then
-        case $1 in 3 | vless-xhttp-encryption) : ;; *) die "仅支持加密 XHTTP，请运行 fczd install。" ;; esac
-      fi
+      (($# <= 1)) || die "用法: fczd install [1/2/3]"
+      [[ $# == 0 ]] || parse_proxy_mode "$1" >/dev/null || die "代理方案只能选 1、2 或 3。"
       ;;
     site) (($# <= 1)) || die "用法: fczd site [HTML文件]" ;;
     uninstall)
@@ -1383,7 +1494,7 @@ manager_main() {
   local action=${1:-menu}
   validate_manager_arguments "$@"
   if [[ $action == help || $action == --help || $action == -h ]]; then
-    printf 'fczd [menu|install|list|status|start|stop|restart|check|link|site [HTML文件]|uninstall [--yes]]\n'
+    printf 'fczd [menu|install [1/2/3]|list|status|start|stop|restart|check|link|site [HTML文件]|uninstall [--yes]]\n'
     return 0
   fi
   if ((EUID != 0)); then
@@ -1420,10 +1531,7 @@ main() {
   local name
   ((EUID == 0)) || die "请使用 sudo 运行此脚本。"
   [[ $(uname -s) == "Linux" ]] || die "仅支持 Linux。"
-  case "${PROXY_MODE,,}" in
-    '' | 3 | vless-xhttp-encryption) ;;
-    *) die "仅支持 VLESS + XHTTP + Encryption，请移除旧 PROXY_MODE 设置。" ;;
-  esac
+  [[ -z $PROXY_MODE ]] || parse_proxy_mode "$PROXY_MODE" >/dev/null || die "PROXY_MODE 只能选 1、2 或 3。"
   preflight_environment
   check_manager_destination
   acquire_install_lock
@@ -1438,8 +1546,12 @@ main() {
     ensure_cloudflared
   fi
   create_service_user
-  install_xray
-  prepare_vless_encryption
+  if [[ $PROXY_MODE == vmess-ws ]]; then
+    install_sing_box
+  else
+    install_xray
+    prepare_vless_encryption
+  fi
   write_configuration
   write_client_link
   install_management

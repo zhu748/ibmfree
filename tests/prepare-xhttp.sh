@@ -28,6 +28,7 @@ install() {
 }
 
 CUSTOM_UUID=11111111-1111-4111-8111-111111111111
+PROXY_MODE=${4:-vless-xhttp-encryption}
 PUBLIC_DOMAIN=edge.example.com
 WS_PATH="/$(random_hex 12)/$(random_hex 16)"
 SING_BOX_PORT=${2:?core port required}
@@ -35,7 +36,7 @@ ORIGIN_PORT=${3:?origin port required}
 validate_port "$SING_BOX_PORT" && validate_port "$ORIGIN_PORT" || die 'invalid fixture port'
 [[ $SING_BOX_PORT != "$ORIGIN_PORT" ]] || die 'fixture ports must differ'
 mkdir -p "$CONFIG_DIR" "${CONFIG_DIR}/tls" "$SITE_ROOT"
-printf '<html>XHTTP loopback fixture</html>\n' >"${SITE_ROOT}/index.html"
+printf '<html>VLESS loopback fixture</html>\n' >"${SITE_ROOT}/index.html"
 prepare_vless_encryption
 render_core_configuration "$CONFIG_PATH"
 printf '{"decryption":"%s","encryption":"%s"}\n' "$VLESS_DECRYPTION" "$VLESS_ENCRYPTION" >"$ENCRYPTION_PATH"

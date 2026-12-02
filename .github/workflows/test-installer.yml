@@ -39,9 +39,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y nginx unzip
-      - name: Verify actual nginx privacy and WebSocket behavior
+      - name: Verify nginx privacy and XHTTP routing
         run: node tests/nginx-privacy.cjs
-      - name: Verify real VMess authentication and bidirectional traffic
-        run: node tests/vmess-loopback.cjs
-      - name: Verify real XHTTP and optional VLESS Encryption traffic
+      - name: Verify encrypted VLESS XHTTP traffic
         run: node tests/xhttp-loopback.cjs

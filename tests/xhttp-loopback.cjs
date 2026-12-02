@@ -1,4 +1,4 @@
-// Real VLESS/XHTTP (plain and Encryption) traffic through production nginx/server templates, on loopback only.
+// Real encrypted VLESS XHTTP traffic through production nginx/server templates, on loopback only.
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -24,8 +24,6 @@ let targetHits = 0;
 let uploadedBytes = 0;
 let binary;
 let link;
-let profile;
-let auth = '';
 let cleanupPromise;
 
 function hash(data) { return crypto.createHash('sha256').update(data).digest('hex'); }
@@ -164,7 +162,7 @@ async function checkMode(mode, originPort) {
     if (mode === 'tunnel') {
       await run('bash', ['-c', 'source "$1"; check_local_site', 'health-fixture', path.join(root, 'installer.sh')], {
         env: { ...process.env, FIXTURE_ROOT: root, REPO_ROOT: path.resolve(__dirname, '..'),
-          PROXY_MODE: profile, PUBLIC_DOMAIN: link.hostname,
+          PUBLIC_DOMAIN: link.hostname,
           WS_PATH: link.searchParams.get('path'), ORIGIN_PORT: String(originPort) },
       });
     }
@@ -179,13 +177,10 @@ async function checkMode(mode, originPort) {
     assert.equal(targetHits - hitsBefore, 3, 'requests bypassed or retried the target');
     assert.equal(uploadedBytes - bytesBefore, payload.length, 'upload did not arrive intact');
     await stop(client.child);
-    if (profile.endsWith('-encryption')) {
-      client = await startClient(mode, originPort, 'legacy-packet-up');
-      await transfer(client.port, `${mode}-legacy-packet-up`, true);
-      await stop(client.child);
-    }
-    for (const variant of ['wrong-uuid', 'wrong-path', 'wrong-host',
-      ...(profile.endsWith('-encryption') ? ['wrong-encryption'] : [])]) {
+    client = await startClient(mode, originPort, 'legacy-packet-up');
+    await transfer(client.port, `${mode}-legacy-packet-up`, true);
+    await stop(client.child);
+    for (const variant of ['wrong-uuid', 'wrong-path', 'wrong-host', 'wrong-encryption']) {
       client = await startClient(mode, originPort, variant);
       const before = targetHits;
       await assert.rejects(() => transfer(client.port, `${mode}-${variant}`), error =>
@@ -196,7 +191,7 @@ async function checkMode(mode, originPort) {
     }
     client = await startClient(mode, originPort, 'valid-after-rejection');
     await transfer(client.port, `${mode}-recovery`);
-    console.log(`PASS real ${profile}${auth ? `/${auth}` : ''} ${mode}: exported link, concurrent 1 MiB downloads/upload, rejected UUID/path/Host/key, recovery`);
+    console.log(`PASS real VLESS XHTTP/ML-KEM-768 ${mode}: exported link, concurrent 1 MiB downloads/upload, rejected UUID/path/Host/key, recovery`);
   } catch (error) {
     console.error(`${mode} nginx: ${nginx.log}`);
     if (client) console.error(`${client.child.label}: ${client.child.log}`);
@@ -264,47 +259,39 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
     target.on('connection', socket => { targetSockets.add(socket); socket.once('close', () => targetSockets.delete(socket)); });
     target.listen(await freePort(), '127.0.0.1');
     await once(target, 'listening');
-    for ([profile, auth] of [['vless-xhttp', ''], ['vless-xhttp-encryption', 'x25519'],
-      ['vless-xhttp-encryption', 'mlkem768']]) {
-      const corePort = await freePort(), originPort = await freePort();
-      await run('bash', [path.join(__dirname, 'prepare-vmess.sh'), root, String(corePort), String(originPort), profile],
-        auth ? { env: { ...process.env, VLESS_AUTH: auth } } : {});
-      await run(binary, ['run', '-test', '-config', path.join(root, 'config/config.json')]);
-      link = new URL(fs.readFileSync(path.join(root, 'config/client.txt'), 'utf8').trim());
-      assert.equal(link.protocol, 'vless:');
-      assert.equal(link.searchParams.get('security'), 'tls');
-      assert.equal(link.searchParams.get('type'), 'xhttp');
-      assert.equal(link.searchParams.get('mode'), profile.endsWith('-encryption') ? 'auto' : 'packet-up');
-      const server = JSON.parse(fs.readFileSync(path.join(root, 'config/config.json'), 'utf8')).inbounds[0];
-      assert.equal(link.username, server.settings.clients[0].id);
-      assert.equal(link.searchParams.get('path'), server.streamSettings.xhttpSettings.path);
-      if (auth === 'mlkem768') {
-        assert.equal(link.searchParams.get('encryption').split('.').at(-1).length, 1579, 'client ML-KEM-768 public key length');
-        assert.equal(server.settings.decryption.split('.').at(-1).length, 86, 'server ML-KEM-768 seed length');
-      }
-      if (profile.endsWith('-encryption')) {
-        assert.ok(!link.href.includes(server.settings.decryption.split('.').at(-1)), 'private key in share link');
-        assert.equal(fs.statSync(path.join(root, 'config/vless-keys.json')).mode & 0o777, 0o600);
-      }
-      const configFile = path.join(root, 'config/config.json');
-      const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-      // Xray 26.11.9 blocks private targets by default. Permit ONLY this test
-      // endpoint, in the temporary fixture; production keeps upstream defaults.
-      config.outbounds[0].settings = { finalRules: [{ action: 'allow', network: 'tcp',
-        ip: ['127.0.0.1/32'], port: String(target.address().port) }] };
-      if (process.env.XRAY_TEST_DEBUG) config.log.loglevel = 'debug';
-      fs.writeFileSync(configFile, JSON.stringify(config));
-      await run(binary, ['run', '-test', '-config', configFile]);
-      const core = start(binary, ['run', '-config', path.join(root, 'config/config.json')], profile + (auth ? `/${auth}` : '') + ' server');
-      try {
-        await waitPort(core, corePort);
-        await checkMode('tunnel', originPort);
-        await checkMode('direct', await freePort());
-      } catch (error) {
-        console.error(`${core.label}: ${core.log}`);
-        throw error;
-      } finally { await stop(core); }
-    }
+    const corePort = await freePort(), originPort = await freePort();
+    await run('bash', [path.join(__dirname, 'prepare-xhttp.sh'), root, String(corePort), String(originPort)]);
+    await run(binary, ['run', '-test', '-config', path.join(root, 'config/config.json')]);
+    link = new URL(fs.readFileSync(path.join(root, 'config/client.txt'), 'utf8').trim());
+    assert.equal(link.protocol, 'vless:');
+    assert.equal(link.searchParams.get('security'), 'tls');
+    assert.equal(link.searchParams.get('type'), 'xhttp');
+    assert.equal(link.searchParams.get('mode'), 'auto');
+    const server = JSON.parse(fs.readFileSync(path.join(root, 'config/config.json'), 'utf8')).inbounds[0];
+    assert.equal(link.username, server.settings.clients[0].id);
+    assert.equal(link.searchParams.get('path'), server.streamSettings.xhttpSettings.path);
+    assert.equal(link.searchParams.get('encryption').split('.').at(-1).length, 1579, 'client ML-KEM-768 public key length');
+    assert.equal(server.settings.decryption.split('.').at(-1).length, 86, 'server ML-KEM-768 seed length');
+    assert.ok(!link.href.includes(server.settings.decryption.split('.').at(-1)), 'private key in share link');
+    assert.equal(fs.statSync(path.join(root, 'config/vless-keys.json')).mode & 0o777, 0o600);
+    const configFile = path.join(root, 'config/config.json');
+    const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    // Xray 26.11.9 blocks private targets by default. Permit ONLY this test
+    // endpoint, in the temporary fixture; production keeps upstream defaults.
+    config.outbounds[0].settings = { finalRules: [{ action: 'allow', network: 'tcp',
+      ip: ['127.0.0.1/32'], port: String(target.address().port) }] };
+    if (process.env.XRAY_TEST_DEBUG) config.log.loglevel = 'debug';
+    fs.writeFileSync(configFile, JSON.stringify(config));
+    await run(binary, ['run', '-test', '-config', configFile]);
+    const core = start(binary, ['run', '-config', path.join(root, 'config/config.json')], 'VLESS XHTTP server');
+    try {
+      await waitPort(core, corePort);
+      await checkMode('tunnel', originPort);
+      await checkMode('direct', await freePort());
+    } catch (error) {
+      console.error(`${core.label}: ${core.log}`);
+      throw error;
+    } finally { await stop(core); }
   } catch (error) {
     console.error(error);
     for (const child of children) console.error(`${child.label}: ${child.log}`);

@@ -15,8 +15,7 @@
         "security": "none",
         "xhttpSettings": {
           "path": "{{WS_PATH}}",
-          "mode": "{{XHTTP_MODE}}",
-          "extra": { "noSSEHeader": {{XHTTP_NO_SSE_HEADER}} }
+          "mode": "auto"
         }
       }
     }

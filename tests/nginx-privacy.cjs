@@ -3,7 +3,6 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const https = require('node:https');
 const tls = require('node:tls');
-const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -14,11 +13,13 @@ const { setTimeout: delay } = require('node:timers/promises');
 const repo = path.resolve(__dirname, '..');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ibmfree-nginx-'));
 const site = path.join(root, 'site');
-const wsPath = '/service/0123456789abcdef';
+const xhttpPath = '/service/0123456789abcdef';
+const sessionPath = `${xhttpPath}/session`;
+const uploadPath = `${sessionPath}/0`;
 let child;
 let backend;
 let failureCode = 0;
-let dropHandshake = false;
+let dropRequest = false;
 let hits = 0;
 const sockets = new Set();
 
@@ -50,10 +51,6 @@ function request(mode, port, uri, options = {}) {
       res.on('data', chunk => { body += chunk; });
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
     });
-    req.on('upgrade', (res, socket) => {
-      socket.destroy();
-      resolve({ status: res.statusCode, headers: res.headers, body: '' });
-    });
     req.on('timeout', () => req.destroy(new Error('request timed out')));
     req.on('error', reject);
     req.end();
@@ -84,12 +81,12 @@ async function checkMode(mode) {
   const error = path.join(root, `${mode}.error.log`);
   const conf = path.join(root, `${mode}.conf`);
   const values = {
-    ORIGIN_PORT: port, PUBLIC_DOMAIN: 'edge.example.com', WS_PATH: wsPath,
+    ORIGIN_PORT: port, PUBLIC_DOMAIN: 'edge.example.com', WS_PATH: xhttpPath,
     SING_BOX_PORT: backend.address().port, SITE_ROOT: site,
     TLS_CERT_PATH: path.join(root, 'cert.pem'), TLS_KEY_PATH: path.join(root, 'key.pem'),
   };
   let template = fs.readFileSync(path.join(repo, 'templates', `nginx-${mode}.conf.tpl`), 'utf8')
-    .replace('{{PROXY_LOCATION}}', fs.readFileSync(path.join(repo, 'templates/nginx-ws-location.conf.tpl'), 'utf8'))
+    .replace('{{PROXY_LOCATION}}', fs.readFileSync(path.join(repo, 'templates/nginx-xhttp-location.conf.tpl'), 'utf8'))
     .replace(/\{\{([A-Z_]+)\}\}/g, (_, key) => {
       assert.ok(Object.hasOwn(values, key), `unknown placeholder ${key}`);
       return values[key];
@@ -120,12 +117,12 @@ async function checkMode(mode) {
   const privatePaths = ['/index.html.bak.20260101', '/index.html.restore.test', '/config.json',
     '/client.txt', '/tunnel.token', '/vless-keys.json', '/install-state.json', '/.git/config', '/%2egit/config', '/index.html~',
     '/.edge-stage.fixture/payload', '/%2eedge-stage.fixture/payload'];
-  for (const uri of [...privatePaths, wsPath]) {
+  for (const uri of [...privatePaths, xhttpPath]) {
     const res = await request(mode, port, uri);
     assert.equal(res.status, 404, uri);
     assert.equal(res.body, baseline.body, uri);
   }
-  const wrongHost = await request(mode, port, wsPath, { headers: { Host: 'unknown.example.com' } });
+  const wrongHost = await request(mode, port, xhttpPath, { headers: { Host: 'unknown.example.com' } });
   assert.equal(wrongHost.status, 404);
   assert.equal(wrongHost.body, baseline.body);
   const redirect = await request(mode, port, '/assets');
@@ -137,89 +134,61 @@ async function checkMode(mode) {
   const asset = await request(mode, port, '/assets/public.txt');
   assert.equal(asset.status, 200, 'turning off listings blocked normal static assets');
   assert.equal(asset.body, 'public-asset-sentinel');
-  const validHeaders = { Connection: 'Upgrade', Upgrade: 'websocket',
-    'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==' };
-  for (const [uri, host] of [['/missing', 'edge.example.com'], [wsPath, 'unknown.example.com']]) {
+  for (const [uri, host] of [['/missing/session', 'edge.example.com'], [uploadPath, 'unknown.example.com']]) {
     const before = hits;
-    const res = await request(mode, port, uri, { headers: { ...validHeaders, Host: host } });
-    assert.equal(res.status, 404, 'complete handshake bypassed Host/path routing');
+    const res = await request(mode, port, uri, { method: 'POST', headers: { Host: host } });
+    assert.equal(res.status, 404, 'request bypassed Host/path routing');
     assert.equal(res.body, baseline.body);
     assert.equal(hits, before, 'unknown Host/path reached backend');
   }
-  const invalidRequests = ['POST', 'PUT', 'OPTIONS', 'HEAD'].map(method => ({ method, headers: validHeaders }));
-  for (const [field, value] of [
-    ['Connection', null], ['Connection', 'close'], ['Connection', 'keep-alive, not-upgrade'],
-    ['Connection', 'keep-alive upgrade'], ['Upgrade', null], ['Upgrade', 'h2c'],
-    ['Sec-WebSocket-Version', null], ['Sec-WebSocket-Version', '12'], ['Sec-WebSocket-Version', '13, 8'],
-    ['Sec-WebSocket-Key', null], ['Sec-WebSocket-Key', ''], ['Sec-WebSocket-Key', 'not-base64'],
-    ['Sec-WebSocket-Key', Buffer.alloc(15).toString('base64')],
-    ['Sec-WebSocket-Key', Buffer.alloc(17).toString('base64')],
-    ['Sec-WebSocket-Key', '!!!!!!!!!!!!!!!!!!!!!!=='],
-  ]) {
-    const headers = { ...validHeaders, [field]: value };
-    if (value === null) delete headers[field];
-    invalidRequests.push({ headers });
-  }
-  for (const options of invalidRequests) {
+  for (const method of ['PUT', 'OPTIONS', 'HEAD']) {
     const before = hits;
-    const ordinary = await request(mode, port, '/missing', options);
-    const blocked = await request(mode, port, wsPath, options);
-    assert.equal(blocked.status, 404, JSON.stringify(options));
-    assert.equal(blocked.body, ordinary.body, 'invalid handshake differs from ordinary missing resource');
-    for (const name of ['content-type', 'content-length']) {
-      assert.equal(blocked.headers[name], ordinary.headers[name], `invalid handshake leaks via ${name}`);
-    }
-    for (const name of ['sec-websocket-accept', 'sec-websocket-version', 'upgrade']) {
-      assert.equal(blocked.headers[name], undefined, `invalid handshake leaks ${name}`);
-    }
-    assert.equal(hits, before, 'incomplete handshake reached backend');
+    const ordinary = await request(mode, port, '/missing', { method });
+    const blocked = await request(mode, port, sessionPath, { method });
+    assert.equal(blocked.status, 404, method);
+    assert.equal(blocked.body, ordinary.body, 'blocked method differs from ordinary missing resource');
+    assert.equal(hits, before, 'blocked method reached backend');
   }
   for (const code of [301, 302, 303, 307, 308, 400, 401, 403, 404, 405, 407, 426, 500, 502, 503, 504]) {
     failureCode = code;
     const before = hits;
-    const res = await request(mode, port, wsPath, { headers: validHeaders });
+    const res = await request(mode, port, uploadPath, { method: 'POST' });
     assert.equal(hits, before + 1, 'upstream-error test did not reach backend');
     assert.equal(res.status, 404, `upstream status ${code}`);
     assert.equal(res.body, baseline.body, `upstream body ${code}`);
     assert.equal(res.headers['x-powered-by'], undefined, 'backend implementation header leaked');
-    assert.equal(res.headers['sec-websocket-version'], undefined, 'backend protocol error header leaked');
     assert.equal(res.headers.location, undefined, 'backend redirect exposed an internal address');
     assert.ok(!JSON.stringify(res.headers).includes('backend-build-sentinel'));
   }
   failureCode = 0;
-  dropHandshake = true;
+  dropRequest = true;
   const beforeDisconnect = hits;
-  const disconnected = await request(mode, port, wsPath, { headers: validHeaders });
+  const disconnected = await request(mode, port, uploadPath, { method: 'POST' });
   assert.equal(hits, beforeDisconnect + 1, 'disconnect fixture was not exercised');
   assert.equal(disconnected.status, 404, 'upstream disconnect exposed a gateway error');
   assert.equal(disconnected.body, baseline.body);
-  dropHandshake = false;
+  dropRequest = false;
 
   const backendPort = backend.address().port;
   await stopBackend();
-  const offline = await request(mode, port, wsPath, { headers: validHeaders });
+  const offline = await request(mode, port, uploadPath, { method: 'POST' });
   assert.equal(offline.status, 404, 'connection refusal exposed a gateway error');
   assert.equal(offline.body, baseline.body);
   assert.equal(offline.headers.location, undefined);
   assert.equal((await request(mode, port, '/')).status, 200, 'backend outage took down the static site');
   backend.listen(backendPort, '127.0.0.1');
   await once(backend, 'listening');
-  for (const [index, connection] of ['Upgrade', 'keep-alive, Upgrade', 'Upgrade, keep-alive',
-    'keep-alive , \tUpGrAdE , close'].entries()) {
-    const key = index === 0 ? validHeaders['Sec-WebSocket-Key'] :
-      (index === 1 ? Buffer.alloc(16, 255) : crypto.randomBytes(16)).toString('base64');
+  for (const [method, uri] of [['GET', sessionPath], ['POST', uploadPath]]) {
     const before = hits;
-    const valid = await request(mode, port, wsPath, { headers: { ...validHeaders,
-      Connection: connection, Upgrade: 'WebSocket', 'Sec-WebSocket-Key': key } });
-    assert.equal(valid.status, 101, `valid WebSocket rejected: ${connection}`);
+    const valid = await request(mode, port, uri, { method });
+    assert.equal(valid.status, 200, `valid XHTTP request rejected: ${method}`);
+    assert.equal(valid.body, 'backend-response-sentinel');
     for (const field of ['x-powered-by', 'x-runtime', 'x-aspnet-version', 'x-generator',
       'x-backend-server', 'www-authenticate', 'proxy-authenticate']) {
-      assert.equal(valid.headers[field], undefined, `successful upgrade leaked ${field}`);
+      assert.equal(valid.headers[field], undefined, `successful request leaked ${field}`);
     }
     assert.ok(!JSON.stringify(valid.headers).includes('backend-build-sentinel'));
-    assert.equal(valid.headers['sec-websocket-accept'], crypto.createHash('sha1')
-      .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64'));
-    assert.equal(hits, before + 1, 'valid handshake did not reach backend');
+    assert.equal(hits, before + 1, 'valid request did not reach backend');
   }
   await request(mode, port, '/missing?token=private-query-sentinel', {
     headers: { Referer: 'https://example.com/private-referrer-sentinel' },
@@ -236,10 +205,10 @@ async function checkMode(mode) {
   await stopNginx();
   const log = fs.readFileSync(access, 'utf8');
   assert.ok(log.includes('404'), 'diagnostic status log missing');
-  for (const value of [wsPath, 'private-query-sentinel', 'private-referrer-sentinel']) {
+  for (const value of [xhttpPath, 'private-query-sentinel', 'private-referrer-sentinel']) {
     assert.ok(!log.includes(value), `access log contains ${value}`);
   }
-  console.log(`PASS real nginx ${mode}: private files/staging, no listing, uniform errors/redirects, backend outage/recovery, ${invalidRequests.length} blocked handshakes, valid WebSocket variants`);
+  console.log(`PASS real nginx ${mode}: private files/staging, no listing, uniform errors/redirects, backend outage/recovery, blocked methods, allowed XHTTP GET and POST`);
 }
 
 (async () => {
@@ -256,28 +225,21 @@ async function checkMode(mode) {
     }
     run('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
       '-subj', '/CN=edge.example.com', '-keyout', path.join(root, 'key.pem'), '-out', path.join(root, 'cert.pem')]);
-    backend = http.createServer((req, res) => { hits++; res.writeHead(failureCode || 400); res.end('backend-detail-sentinel'); });
-    backend.on('connection', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
-    backend.on('upgrade', (req, socket) => {
+    backend = http.createServer((req, res) => {
       hits++;
-      if (dropHandshake) { socket.destroy(); return; }
-      if (failureCode || !req.headers['sec-websocket-key']) {
-        const body = 'backend-detail-sentinel';
-        const redirect = failureCode >= 300 && failureCode < 400 ?
-          `Location: http://127.0.0.1:${backend.address().port}/internal-redirect-sentinel\r\n` : '';
-        socket.end(`HTTP/1.1 ${failureCode || 400} Failure\r\nContent-Length: ${Buffer.byteLength(body)}\r\n` +
-          'Server: backend-build-sentinel\r\nX-Powered-By: backend-library-sentinel\r\n' +
-          `Sec-WebSocket-Version: 13\r\n${redirect}\r\n${body}`);
-        return;
+      if (dropRequest) { req.socket.destroy(); return; }
+      const headers = {
+        Server: 'backend-build-sentinel', 'X-Powered-By': 'core-engine', 'X-Runtime': 'core-runtime',
+        'X-AspNet-Version': 'core-version', 'X-Generator': 'core-generator', 'X-Backend-Server': 'internal',
+        'WWW-Authenticate': 'Basic realm="internal"', 'Proxy-Authenticate': 'Basic realm="internal"',
+      };
+      if (failureCode >= 300 && failureCode < 400) {
+        headers.Location = `http://127.0.0.1:${backend.address().port}/internal-redirect-sentinel`;
       }
-      const accept = crypto.createHash('sha1').update(req.headers['sec-websocket-key'] +
-        '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
-      socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n' +
-        'Server: backend-build-sentinel\r\nX-Powered-By: core-engine\r\nX-Runtime: core-runtime\r\n' +
-        'X-AspNet-Version: core-version\r\nX-Generator: core-generator\r\nX-Backend-Server: internal\r\n' +
-        'WWW-Authenticate: Basic realm="internal"\r\nProxy-Authenticate: Basic realm="internal"\r\n' +
-        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      res.writeHead(failureCode || 200, headers);
+      res.end(failureCode ? 'backend-detail-sentinel' : 'backend-response-sentinel');
     });
+    backend.on('connection', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
     backend.listen(0, '127.0.0.1');
     await once(backend, 'listening');
     await checkMode('tunnel');

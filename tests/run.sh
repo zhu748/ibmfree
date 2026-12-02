@@ -16,7 +16,7 @@ load_installer() {
     -e 's|^readonly INSTALL_LOCK_PATH=.*|readonly INSTALL_LOCK_PATH="${TEST_ROOT}/install.lock"|' \
     -e 's|^readonly NGINX_CONFIG=.*|readonly NGINX_CONFIG="${TEST_ROOT}/nginx.conf"|' \
     -e 's|^readonly SYSTEMD_DIR=.*|readonly SYSTEMD_DIR="${TEST_ROOT}/units"|' \
-    -e 's|^readonly SING_BOX_BIN=.*|readonly SING_BOX_BIN="${TEST_ROOT}/edge-router"|' \
+    -e 's|^readonly CORE_BIN=.*|readonly CORE_BIN="${TEST_ROOT}/edge-router"|' \
     -e 's|^readonly MANAGER_DIR=.*|readonly MANAGER_DIR="${TEST_ROOT}/manager"|' \
     -e 's|^readonly COMMAND_PATH=.*|readonly COMMAND_PATH="${TEST_ROOT}/bin/fczd"|' \
     -e 's|^readonly CLOUDFLARED_INSTALL_PATH=.*|readonly CLOUDFLARED_INSTALL_PATH="${TEST_ROOT}/cloudflared"|' \
@@ -29,7 +29,7 @@ load_installer() {
   TEMP_DIR="${TEST_ROOT}/work"
   PUBLIC_DOMAIN=edge.example.com
   DEPLOY_MODE=tunnel
-  PROXY_MODE=vmess-ws
+  PROXY_MODE=""
   CUSTOM_UUID=""
   WS_PATH=""
   ORIGIN_PORT=8001
@@ -499,23 +499,17 @@ mock_http() {
     assert_equal "$1" --disable
     [[ " $* " == *" --noproxy * "* ]] || fail 'local request can use a proxy'
     [[ " $* " == *' --http1.1 '* ]] || fail 'HTTP/1.1 not forced'
-    local headers=""
-    while (($#)); do
-      if [[ $1 == --dump-header ]]; then headers=$2; shift; fi
-      shift
-    done
-    if [[ -z $headers ]]; then
-      printf '%s' "${MOCK_HTTP_STATUS:-200}"
-    else
-      printf 'HTTP/1.1 %s Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: %s\r\n\r\n' \
-        "${MOCK_WS_STATUS:-101}" "${MOCK_ACCEPT:-s3pPLMBiTxaQ9kYGzzhZRbK+xOo=}" >"$headers"
-      return "${MOCK_CURL_STATUS:-28}"
+    if [[ $* == *' --request POST --data-binary '* ]]; then
+      [[ ${!#} == *"${WS_PATH}/"*/0 ]] || fail 'not a packet-up probe'
+      printf '%s' "${MOCK_XHTTP_STATUS:-200}"
+      return "${MOCK_CURL_STATUS:-0}"
     fi
+    printf '%s' "${MOCK_HTTP_STATUS:-200}"
   }
   WS_PATH=/existing/0123456789abcdef
 }
 
-test_websocket_upgrade() {
+test_xhttp_probe() {
   mock_http
   check_local_site
   DEPLOY_MODE=direct
@@ -524,14 +518,8 @@ test_websocket_upgrade() {
 
 test_http_only_fails() {
   mock_http
-  MOCK_WS_STATUS=502
+  MOCK_XHTTP_STATUS=502
   if (check_local_site) >"${TEST_ROOT}/error" 2>&1; then fail 'homepage alone passed'; fi
-}
-
-test_forged_accept_fails() {
-  mock_http
-  MOCK_ACCEPT=wrong
-  if (check_local_site) >"${TEST_ROOT}/error" 2>&1; then fail 'invalid accept passed'; fi
 }
 
 test_curl_failure_fails() {
@@ -852,73 +840,28 @@ test_committed_exit_preserves_files() {
   assert_equal "$(<"$file")" installed
 }
 
-test_render_config() {
-  collect_configuration <<<''
-  render_file "${TEMPLATE_DIR}/sing-box.json.tpl" "${TEST_ROOT}/rendered.json"
-  render_file "${TEMPLATE_DIR}/nginx-tunnel.conf.tpl" "${TEST_ROOT}/rendered.conf"
-  grep -q 'listen 127.0.0.1:8001' "${TEST_ROOT}/rendered.conf"
-  if grep -q '{{' "${TEST_ROOT}/rendered.json"; then fail 'unrendered template'; fi
-  node -e 'const fs=require("fs"),assert=require("assert/strict"); const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); assert.equal(c.inbounds[0].type,"vmess"); assert.equal(c.inbounds[0].listen,"127.0.0.1"); assert.equal(c.inbounds[0].transport.type,"ws");' "${TEST_ROOT}/rendered.json"
-}
-
-test_client_link() {
-  collect_configuration <<<''
-  mock_file_install
-  write_client_link
-  node -e 'const fs=require("fs"),assert=require("assert/strict"); const link=fs.readFileSync(process.argv[1],"utf8").trim(); assert.ok(link.startsWith("vmess://")); const c=JSON.parse(Buffer.from(link.slice(8),"base64").toString("utf8")); assert.equal(c.id,"11111111-1111-4111-8111-111111111111"); assert.equal(c.add,"edge.example.com"); assert.equal(c.path,Buffer.from(process.argv[2],"base64").toString("utf8")); assert.equal(c.net,"ws"); assert.equal(c.tls,"tls"); assert.equal(c.port,"443"); assert.ok(!JSON.stringify(c).includes("test-only-token"));' "$CLIENT_PATH" "$(printf '%s' "$WS_PATH" | base64 | tr -d '\r\n')"
-}
-
-test_vmess_fixture() {
-  mkdir "${TEST_ROOT}/fixture"
-  local metadata
-  metadata=$(bash "${REPO_ROOT}/tests/prepare-vmess.sh" "${TEST_ROOT}/fixture" 23456 23457)
-  [[ $metadata =~ ^[0-9]+\.[0-9]+\.[0-9]+\ (amd64|arm64|s390x)\ [a-f0-9]{64}$ ]] || fail 'invalid release fixture metadata'
-  node -e 'const fs=require("fs"),path=require("path"),assert=require("assert/strict"); const root=process.argv[1]; const c=JSON.parse(fs.readFileSync(path.join(root,"config/config.json"),"utf8")); const uri=fs.readFileSync(path.join(root,"config/client.txt"),"utf8").trim(); assert.ok(uri.startsWith("vmess://")); const v=JSON.parse(Buffer.from(uri.slice(8),"base64").toString("utf8")); assert.equal(v.id,c.inbounds[0].users[0].uuid); assert.equal(v.path,c.inbounds[0].transport.path); assert.equal(c.inbounds[0].listen_port,23456); assert.equal(v.net,"ws"); assert.equal(v.tls,"tls"); for (const mode of ["tunnel","direct"]) { const n=fs.readFileSync(path.join(root,mode+".tpl.conf"),"utf8"); assert.ok(n.includes(v.path)); assert.ok(n.includes("127.0.0.1:23456")); assert.ok(!n.includes("{{")); }' "${TEST_ROOT}/fixture"
-}
-
-test_profile_selection() {
-  local choice expected
-  for choice in 1 2 3; do
-    PROXY_MODE=""
-    collect_configuration <<<"$choice"
-    case $choice in
-      1) expected=vmess-ws ;; 2) expected=vless-xhttp ;; 3) expected=vless-xhttp-encryption ;;
-    esac
-    assert_equal "$PROXY_MODE" "$expected"
-  done
-  PROXY_MODE=invalid
-  if (collect_configuration </dev/null) >"${TEST_ROOT}/error" 2>&1; then fail 'invalid profile accepted'; fi
-}
-
 set_fixture_keys() {
   VLESS_DECRYPTION="mlkem768x25519plus.native.600s.$(printf 'a%.0s' {1..43})"
   VLESS_ENCRYPTION="mlkem768x25519plus.native.0rtt.$(printf 'b%.0s' {1..43})"
 }
 
-test_vless_reinstall_and_switch() {
-  PROXY_MODE=vless-xhttp-encryption
+test_vless_reinstall() {
   collect_configuration </dev/null
   set_fixture_keys
   render_core_configuration "$CONFIG_PATH"
   printf '{"decryption":"%s","encryption":"%s"}\n' "$VLESS_DECRYPTION" "$VLESS_ENCRYPTION" >"$ENCRYPTION_PATH"
   local old_uuid=$CUSTOM_UUID old_path=$WS_PATH old_port=$SING_BOX_PORT old_key=$VLESS_DECRYPTION
-  PROXY_MODE="" CUSTOM_UUID="" WS_PATH="" SING_BOX_PORT=""
+  CUSTOM_UUID="" WS_PATH="" SING_BOX_PORT=""
   collect_configuration </dev/null
-  assert_equal "$PROXY_MODE" vless-xhttp-encryption
   assert_equal "$CUSTOM_UUID" "$old_uuid"
   assert_equal "$WS_PATH" "$old_path"
   assert_equal "$SING_BOX_PORT" "$old_port"
   assert_equal "$VLESS_DECRYPTION" "$old_key"
-  PROXY_MODE=vmess-ws
-  collect_configuration </dev/null
-  render_core_configuration "$CONFIG_PATH"
-  PROXY_MODE=vless-xhttp-encryption
-  collect_configuration </dev/null
-  assert_equal "$VLESS_DECRYPTION" "$old_key"
+  assert_equal "$VLESS_AUTH" x25519
+  prepare_vless_encryption
 }
 
 test_vless_missing_or_mismatched_keys() {
-  PROXY_MODE=vless-xhttp-encryption
   collect_configuration </dev/null
   set_fixture_keys
   render_core_configuration "$CONFIG_PATH"
@@ -934,32 +877,15 @@ test_vless_auth_forms_and_selection() {
   local seed pubkey
   seed=$(printf 'c%.0s' {1..86})
   pubkey=$(printf 'd%.0s' {1..1579})
-  PROXY_MODE=vless-xhttp-encryption
   collect_configuration </dev/null
-  VLESS_AUTH_REQUESTED=""
-  VLESS_AUTH=mlkem768
-  VLESS_DECRYPTION="mlkem768x25519plus.native.600s.$seed"
-  VLESS_ENCRYPTION="mlkem768x25519plus.native.0rtt.$pubkey"
-  render_core_configuration "$CONFIG_PATH"
-  printf '{"decryption":"%s","encryption":"%s"}\n' "$VLESS_DECRYPTION" "$VLESS_ENCRYPTION" >"$ENCRYPTION_PATH"
-  collect_configuration </dev/null
-  assert_equal "$(vless_keys_auth)" mlkem768
-  assert_equal "$VLESS_DECRYPTION" "mlkem768x25519plus.native.600s.$seed"
-  if (printf 'x25519\n' | collect_configuration) >"${TEST_ROOT}/error" 2>&1; then fail 'interactive mismatched form accepted'; fi
-  if (printf '1\n' | collect_configuration) >"${TEST_ROOT}/error" 2>&1; then fail 'interactive numeric-1 mismatched form accepted'; fi
-  collect_configuration <<< $'2\n'
   assert_equal "$VLESS_AUTH" mlkem768
-  VLESS_AUTH_REQUESTED=x25519
-  VLESS_AUTH=x25519
-  if (collect_configuration </dev/null) >"${TEST_ROOT}/error" 2>&1; then fail 'mismatched VLESS_AUTH rotated keys'; fi
-  VLESS_AUTH_REQUESTED=bogus
-  VLESS_AUTH=x25519
-  if (collect_configuration </dev/null) >"${TEST_ROOT}/error" 2>&1; then fail 'invalid VLESS_AUTH accepted'; fi
-  VLESS_AUTH_REQUESTED=""
-  VLESS_AUTH=x25519
-  VLESS_DECRYPTION=none
-  VLESS_ENCRYPTION=none
-  cat >"$SING_BOX_BIN" <<'EOF'
+  if (VLESS_AUTH_REQUESTED=x25519; collect_configuration </dev/null) >"${TEST_ROOT}/error" 2>&1; then
+    fail 'X25519 accepted for a fresh install'
+  fi
+  if (VLESS_AUTH_REQUESTED=bogus; collect_configuration </dev/null) >"${TEST_ROOT}/error" 2>&1; then
+    fail 'invalid VLESS_AUTH accepted'
+  fi
+  cat >"$CORE_BIN" <<'EOF'
 #!/usr/bin/env bash
 printf 'Authentication: X25519, not Post-Quantum\n'
 printf '"decryption": "mlkem768x25519plus.native.600s.%s"\n' "$(printf 'a%.0s' {1..43})"
@@ -968,46 +894,41 @@ printf 'Authentication: ML-KEM-768, Post-Quantum\n'
 printf '"decryption": "mlkem768x25519plus.native.600s.%s"\n' "$(printf 'c%.0s' {1..86})"
 printf '"encryption": "mlkem768x25519plus.native.0rtt.%s"\n' "$(printf 'd%.0s' {1..1579})"
 EOF
-  chmod 0755 "$SING_BOX_BIN"
-  VLESS_AUTH_REQUESTED=mlkem768
-  VLESS_AUTH=mlkem768
+  chmod 0755 "$CORE_BIN"
   prepare_vless_encryption
   assert_equal "$VLESS_DECRYPTION" "mlkem768x25519plus.native.600s.$seed"
   assert_equal "$VLESS_ENCRYPTION" "mlkem768x25519plus.native.0rtt.$pubkey"
-  VLESS_AUTH_REQUESTED=x25519
-  VLESS_AUTH=x25519
-  VLESS_DECRYPTION=none
-  VLESS_ENCRYPTION=none
-  prepare_vless_encryption
-  assert_equal "$(vless_keys_auth)" x25519
-  rm -f "$SING_BOX_BIN"
+  render_core_configuration "$CONFIG_PATH"
+  printf '{"decryption":"%s","encryption":"%s"}\n' "$VLESS_DECRYPTION" "$VLESS_ENCRYPTION" >"$ENCRYPTION_PATH"
+  VLESS_AUTH_REQUESTED=pq
+  collect_configuration </dev/null
+  assert_equal "$(vless_keys_auth)" mlkem768
+  assert_equal "$VLESS_DECRYPTION" "mlkem768x25519plus.native.600s.$seed"
+
 }
 
 test_xray_checksum_failure() {
   download_file() { printf corrupt >"$2"; }
   if (install_xray) >"${TEST_ROOT}/error" 2>&1; then fail 'bad Xray checksum accepted'; fi
   grep -q SHA-256 "${TEST_ROOT}/error"
-  [[ ! -e $SING_BOX_BIN ]] || fail 'unverified binary installed'
+  [[ ! -e $CORE_BIN ]] || fail 'unverified binary installed'
 }
 
 test_vless_output_contract() {
-  local profile
-  for profile in vless-xhttp vless-xhttp-encryption; do
-    PROXY_MODE=$profile
-    CLIENT_ADDRESS=192.0.2.15
-    collect_configuration </dev/null
-    if [[ $profile == vless-xhttp-encryption ]]; then set_fixture_keys; fi
-    render_core_configuration "${TEST_ROOT}/rendered.json"
-    render_file "${TEMPLATE_DIR}/edge-router.service.tpl" "${TEST_ROOT}/edge.service"
-    grep -Fq "run -config ${CONFIG_PATH}" "${TEST_ROOT}/edge.service"
-    render_file "${TEMPLATE_DIR}/nginx-tunnel.conf.tpl" "${TEST_ROOT}/rendered.conf"
-    grep -Fq "location ^~ ${WS_PATH}/" "${TEST_ROOT}/rendered.conf"
-    grep -q 'proxy_request_buffering off' "${TEST_ROOT}/rendered.conf"
-    mock_file_install
-    write_client_link
-    node - "$CLIENT_PATH" "${TEST_ROOT}/rendered.json" "$profile" <<'NODE'
+  CLIENT_ADDRESS=192.0.2.15
+  collect_configuration </dev/null
+  set_fixture_keys
+  render_core_configuration "${TEST_ROOT}/rendered.json"
+  render_file "${TEMPLATE_DIR}/edge-router.service.tpl" "${TEST_ROOT}/edge.service"
+  grep -Fq "run -config ${CONFIG_PATH}" "${TEST_ROOT}/edge.service"
+  render_file "${TEMPLATE_DIR}/nginx-tunnel.conf.tpl" "${TEST_ROOT}/rendered.conf"
+  grep -Fq "location ^~ ${WS_PATH}/" "${TEST_ROOT}/rendered.conf"
+  grep -q 'proxy_request_buffering off' "${TEST_ROOT}/rendered.conf"
+  mock_file_install
+  write_client_link
+  node - "$CLIENT_PATH" "${TEST_ROOT}/rendered.json" <<'NODE'
 const fs = require('node:fs'), assert = require('node:assert/strict');
-const [linkFile, configFile, profile] = process.argv.slice(2);
+const [linkFile, configFile] = process.argv.slice(2);
 const uri = fs.readFileSync(linkFile, 'utf8').trim(), link = new URL(uri);
 const config = JSON.parse(fs.readFileSync(configFile, 'utf8')), inbound = config.inbounds[0];
 assert.equal(link.protocol, 'vless:'); assert.equal(link.port, '443');
@@ -1015,24 +936,20 @@ assert.equal(link.hostname, '192.0.2.15'); assert.equal(link.username, inbound.s
 assert.equal(link.searchParams.get('host'), 'edge.example.com');
 assert.equal(link.searchParams.get('sni'), 'edge.example.com');
 assert.equal(link.searchParams.get('path'), inbound.streamSettings.xhttpSettings.path);
-const encrypted = profile.endsWith('-encryption');
-const mode = encrypted ? 'auto' : 'packet-up';
-assert.equal(link.searchParams.get('type'), 'xhttp'); assert.equal(link.searchParams.get('mode'), mode);
-assert.equal(inbound.streamSettings.xhttpSettings.mode, mode);
-assert.equal(inbound.streamSettings.xhttpSettings.extra.noSSEHeader, !encrypted);
+assert.equal(link.searchParams.get('type'), 'xhttp'); assert.equal(link.searchParams.get('mode'), 'auto');
+assert.equal(inbound.streamSettings.xhttpSettings.mode, 'auto');
+assert.equal(inbound.streamSettings.xhttpSettings.extra?.noSSEHeader ?? false, false);
 assert.equal(link.searchParams.get('security'), 'tls'); assert.equal(inbound.listen, '127.0.0.1');
 assert.equal(inbound.protocol, 'vless'); assert.equal(inbound.streamSettings.security, 'none');
 assert.equal(link.searchParams.has('flow'), false);
-assert.equal(inbound.settings.decryption !== 'none', encrypted);
-assert.equal(link.searchParams.get('encryption') !== 'none', encrypted);
+assert.ok(inbound.settings.decryption.startsWith('mlkem768x25519plus.'));
+assert.ok(link.searchParams.get('encryption').startsWith('mlkem768x25519plus.'));
 assert.ok(!uri.includes('test-only-token'));
-if (encrypted) assert.ok(!uri.includes(inbound.settings.decryption.split('.').at(-1)), 'private key leaked');
+assert.ok(!uri.includes(inbound.settings.decryption.split('.').at(-1)), 'private key leaked');
 NODE
-  done
 }
 
 test_xhttp_health_requires_core() {
-  PROXY_MODE=vless-xhttp
   collect_configuration </dev/null
   local_http_request() { [[ $1 == / ]] && printf 200 || printf 404; }
   if (check_local_site) >"${TEST_ROOT}/error" 2>&1; then fail 'static site alone passed XHTTP health'; fi
@@ -1053,6 +970,11 @@ test_management_bundle() {
   ! grep -q '{{' "$COMMAND_PATH" || fail 'unrendered manager entry'
   env TEST_ROOT="$TEST_ROOT" REPO_ROOT="$REPO_ROOT" "$COMMAND_PATH" help >"${TEST_ROOT}/help"
   grep -q 'uninstall' "${TEST_ROOT}/help"
+  printf 'previous managed template\n' >"${MANAGER_DIR}/templates/sing-box.json.tpl"
+  printf 'user template\n' >"${MANAGER_DIR}/templates/custom.conf"
+  install_management
+  [[ ! -e ${MANAGER_DIR}/templates/sing-box.json.tpl ]] || fail 'retired template still installed'
+  assert_equal "$(<"${MANAGER_DIR}/templates/custom.conf")" 'user template'
   check_manager_destination
 }
 
@@ -1090,14 +1012,14 @@ WORKER
 }
 
 prepare_management_fixture() {
-  PROXY_MODE=vless-xhttp-encryption
   collect_configuration </dev/null
   set_fixture_keys
   render_core_configuration "$CONFIG_PATH"
+  printf '{"decryption":"%s","encryption":"%s"}\n' "$VLESS_DECRYPTION" "$VLESS_ENCRYPTION" >"$ENCRYPTION_PATH"
   render_file "${TEMPLATE_DIR}/nginx-tunnel.conf.tpl" "$NGINX_CONFIG"
   printf '{"deploy_mode":"tunnel","public_domain":"edge.example.com","origin_port":8001}\n' >"$STATE_PATH"
-  printf '#!/usr/bin/env bash\nprintf "Xray fixture version\\n"\n' >"$SING_BOX_BIN"
-  chmod 0755 "$SING_BOX_BIN"
+  printf '#!/usr/bin/env bash\nprintf "Xray fixture version\\n"\n' >"$CORE_BIN"
+  chmod 0755 "$CORE_BIN"
   printf 'secret-client-link' >"$CLIENT_PATH"
   printf 'secret-token' >"$TOKEN_PATH"
 }
@@ -1114,19 +1036,22 @@ test_management_list_private() {
 }
 
 test_management_legacy_configuration() {
-  local profile
-  for profile in vmess-ws vless-xhttp vless-xhttp-encryption; do
-    PROXY_MODE=$profile
-    collect_configuration </dev/null
-    if [[ $profile == vless-xhttp-encryption ]]; then set_fixture_keys; fi
-    render_core_configuration "$CONFIG_PATH"
-    render_file "${TEMPLATE_DIR}/nginx-tunnel.conf.tpl" "$NGINX_CONFIG"
-    PUBLIC_DOMAIN="" WS_PATH="" SING_BOX_PORT=""
-    load_management_configuration
-    assert_equal "$PROXY_MODE" "$profile"
-    assert_equal "$PUBLIC_DOMAIN" edge.example.com
-    assert_equal "$ORIGIN_PORT" 8001
-  done
+  write_existing_config
+  collect_configuration </dev/null
+  render_file "${TEMPLATE_DIR}/nginx-tunnel.conf.tpl" "$NGINX_CONFIG"
+  PUBLIC_DOMAIN="" WS_PATH="" SING_BOX_PORT=""
+  load_management_configuration
+  assert_equal "$(installed_proxy_mode)" vmess-ws
+  assert_equal "$PUBLIC_DOMAIN" edge.example.com
+  assert_equal "$WS_PATH" /existing/0123456789abcdef
+  assert_equal "$SING_BOX_PORT" 24567
+  assert_equal "$ORIGIN_PORT" 8001
+  render_core_configuration "$CONFIG_PATH"
+  assert_equal "$(installed_proxy_mode)" vless-xhttp
+  collect_configuration </dev/null
+  assert_equal "$VLESS_AUTH" mlkem768
+  assert_equal "$CUSTOM_UUID" 22222222-2222-4222-8222-222222222222
+
 }
 
 test_management_install_reuses_token() {
@@ -1135,12 +1060,12 @@ test_management_install_reuses_token() {
   preflight_environment() { :; }
   acquire_install_lock() { :; }
   main() {
-    assert_equal "$PROXY_MODE" 2
+    assert_equal "$PROXY_MODE" 3
     assert_equal "$PUBLIC_DOMAIN" edge.example.com
     assert_equal "$TUNNEL_TOKEN_FILE" "$TOKEN_PATH"
     assert_equal "$WS_PATH" "$(read_json_string "$CONFIG_PATH" path)"
   }
-  manage_install 2
+  manage_install 3
 }
 
 test_management_service_scope() {
@@ -1197,7 +1122,7 @@ test_management_site() {
 test_uninstall_cancel() {
   prepare_management_fixture
   uninstall_deployment <<<''
-  [[ -f $CONFIG_PATH && -f $SING_BOX_BIN && -f $TOKEN_PATH ]] || fail 'cancel removed files'
+  [[ -f $CONFIG_PATH && -f $CORE_BIN && -f $TOKEN_PATH ]] || fail 'cancel removed files'
 }
 
 prepare_uninstall_fixture() {
@@ -1249,7 +1174,7 @@ WORKER
     fail 'failed nginx validation committed uninstall'
   fi
   cmp "$NGINX_CONFIG" "${TEST_ROOT}/nginx.before"
-  [[ -s $CONFIG_PATH && -s $TOKEN_PATH && -x $SING_BOX_BIN && -x $COMMAND_PATH ]] || fail 'failed uninstall lost files'
+  [[ -s $CONFIG_PATH && -s $TOKEN_PATH && -x $CORE_BIN && -x $COMMAND_PATH ]] || fail 'failed uninstall lost files'
   grep -q edge-router "${TEST_ROOT}/restore-calls"
   grep -q nginx "${TEST_ROOT}/restore-calls"
 }
@@ -1289,14 +1214,14 @@ test_management_install_overrides() {
   installed_proxy_mode() { [[ -f ${TEST_ROOT}/locked ]] || fail 'read before lock'; printf vless-xhttp-encryption; }
   main() {
     collect_configuration </dev/null
-    assert_equal "$PROXY_MODE" vless-xhttp
+    assert_equal "$PROXY_MODE" ""
     assert_equal "$WS_PATH" /new-path/0123456789abcdef
     assert_equal "$SING_BOX_PORT" 25001
     assert_equal "$ORIGIN_PORT" 9090
     assert_equal "$DEPLOY_MODE" direct
     assert_equal "$TLS_CERT_FILE" "${TEST_ROOT}/cert"
   }
-  manage_install 2
+  manage_install
 }
 
 test_management_direct_cert_reuse() {
@@ -1312,18 +1237,18 @@ test_management_direct_cert_reuse() {
     assert_equal "$TLS_CERT_FILE" "$TLS_CERT_PATH"
     assert_equal "$TLS_KEY_FILE" "$TLS_KEY_PATH"
   }
-  manage_install 2
+  manage_install
   rm "$TLS_CERT_PATH" "$TLS_KEY_PATH"
   TLS_CERT_FILE="" TLS_KEY_FILE=""
   main() {
     [[ -z $TLS_CERT_FILE && -z $TLS_KEY_FILE ]] || fail 'missing certificates blocked interactive replacement'
   }
-  manage_install 2
+  manage_install
 }
 
 test_management_stop_broken() {
   prepare_management_fixture
-  rm "$SING_BOX_BIN"
+  rm "$CORE_BIN"
   printf broken >"$CONFIG_PATH"
   load_management_configuration() { fail 'stop parsed broken configuration'; }
   preflight_environment() { :; }
@@ -1370,7 +1295,7 @@ test_manager_cli_arguments() {
   validate_manager_arguments uninstall --yes
   local args
   local -a parts
-  for args in 'install 2 extra' 'install invalid' 'uninstall --yes extra' 'uninstall --force' 'restart extra' 'help extra' 'status extra' 'unknown'; do
+  for args in 'install 1' 'install 2' 'install 3 extra' 'install invalid' 'uninstall --yes extra' 'uninstall --force' 'restart extra' 'help extra' 'status extra' 'unknown'; do
     read -r -a parts <<<"$args"
     if (validate_manager_arguments "${parts[@]}") >"${TEST_ROOT}/error" 2>&1; then fail 'unexpected arguments accepted'; fi
   done
@@ -1631,16 +1556,16 @@ for test in test_first_install test_repeat_install test_explicit_values test_inv
   test_cloudflared_official_install test_cloudflared_checksum_failure \
   test_tunnel_metrics_private test_tunnel_core_independent test_tunnel_settings_reinstall \
   test_listener_audit_loopback test_listener_audit_exposure test_listener_audit_direct \
-  test_listener_audit_unrelated test_listener_audit_unavailable test_websocket_upgrade \
-  test_http_only_fails test_forged_accept_fails test_curl_failure_fails \
+  test_listener_audit_unrelated test_listener_audit_unavailable test_xhttp_probe \
+  test_http_only_fails test_curl_failure_fails \
   test_backup_once test_site_preserved test_site_no_deployment_marker test_site_backup_private \
   test_atomic_install test_atomic_install_copy_failure test_atomic_install_rename_failure \
   test_atomic_install_stage_failure test_atomic_install_same_file test_atomic_install_signals \
   test_managed_directory_rejected test_atomic_install_symlink test_atomic_install_running_binary \
   test_missing_backup test_atomic_restore_copy_failure test_atomic_restore_rename_failure \
   test_atomic_restore_signal test_rollback_restores_files \
-  test_exit_rolls_back test_signal_rolls_back test_committed_exit_preserves_files test_render_config test_client_link test_vmess_fixture \
-  test_profile_selection test_vless_reinstall_and_switch test_vless_missing_or_mismatched_keys \
+  test_exit_rolls_back test_signal_rolls_back test_committed_exit_preserves_files \
+  test_vless_reinstall test_vless_missing_or_mismatched_keys \
   test_vless_auth_forms_and_selection \
   test_xray_checksum_failure test_vless_output_contract test_xhttp_health_requires_core \
   test_management_bundle test_management_conflicts test_management_bundle_rollback test_management_list_private test_management_legacy_configuration \

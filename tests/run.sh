@@ -307,7 +307,7 @@ test_choose_port_exhausted() {
 test_large_cloudflared_help() {
   CLOUDFLARED_BIN="${TEST_ROOT}/cloudflared"
   printf '%s\n' '#!/usr/bin/env bash' \
-    '[[ $* == "tunnel --no-autoupdate --metrics 127.0.0.1:0 run --help" ]] || exit 2' \
+    '[[ $* == "tunnel --no-autoupdate --metrics 127.0.0.1:0 --edge-ip-version auto --protocol http2 run --help" ]] || exit 2' \
     "printf '%s\n' '--token-file'" \
     "printf '%200000s\n' x" >"$CLOUDFLARED_BIN"
   chmod 0755 "$CLOUDFLARED_BIN"
@@ -326,7 +326,7 @@ test_broken_cloudflared() {
 test_cloudflared_arch_dispatch() {
   local mock="${TEST_ROOT}/cloudflared"
   printf '%s\n' '#!/usr/bin/env bash' \
-    '[[ $* == "tunnel --no-autoupdate --metrics 127.0.0.1:0 run --help" ]] || exit 2' \
+    '[[ $* == "tunnel --no-autoupdate --metrics 127.0.0.1:0 --edge-ip-version auto --protocol http2 run --help" ]] || exit 2' \
     "printf '%s\n' '--token-file'" >"$mock"
   chmod 0755 "$mock"
   command() { if [[ $1 == -v && $2 == cloudflared ]]; then return 1; fi; builtin command "$@"; }
@@ -382,7 +382,7 @@ test_cloudflared_checksum_failure() {
 test_tunnel_metrics_private() {
   CLOUDFLARED_BIN=/usr/local/bin/cloudflared
   render_file "${TEMPLATE_DIR}/edge-tunnel.service.tpl" "${TEST_ROOT}/tunnel.service"
-  grep -Fqx -- "ExecStart=${CLOUDFLARED_BIN} tunnel --no-autoupdate --metrics 127.0.0.1:0 run --token-file ${TOKEN_PATH}" \
+  grep -Fqx -- "ExecStart=${CLOUDFLARED_BIN} tunnel --no-autoupdate --metrics 127.0.0.1:0 --edge-ip-version auto --protocol http2 run --token-file ${TOKEN_PATH}" \
     "${TEST_ROOT}/tunnel.service"
   if grep -q 'test-only-token' "${TEST_ROOT}/tunnel.service"; then fail 'service contains token contents'; fi
 }
@@ -395,6 +395,36 @@ test_tunnel_core_independent() {
   if grep -Eq '^(Requires|Requisite|BindsTo|PartOf)=.*edge-router' "${TEST_ROOT}/tunnel.service"; then
     fail 'core shutdown can stop the static-site tunnel'
   fi
+}
+
+test_tunnel_settings_reinstall() {
+  write_existing_config
+  printf '%s\n' '{"deploy_mode":"tunnel","origin_port":8001}' >"$STATE_PATH"
+  collect_configuration </dev/null
+  assert_equal "$TUNNEL_PROTOCOL" http2
+  assert_equal "$CLIENT_ADDRESS" ''
+
+  printf '%s\n' '{"deploy_mode":"tunnel","origin_port":8001,"tunnel_protocol":"quic","client_address":"cdn.example.net"}' >"$STATE_PATH"
+  TUNNEL_PROTOCOL="" CLIENT_ADDRESS=""
+  collect_configuration </dev/null
+  assert_equal "$TUNNEL_PROTOCOL" quic
+  assert_equal "$CLIENT_ADDRESS" cdn.example.net
+  render_file "${TEMPLATE_DIR}/edge-tunnel.service.tpl" "${TEST_ROOT}/tunnel.service"
+  grep -Fq -- '--protocol quic run --token-file' "${TEST_ROOT}/tunnel.service"
+
+  TUNNEL_PROTOCOL=auto CLIENT_ADDRESS=192.0.2.15
+  collect_configuration </dev/null
+  assert_equal "$TUNNEL_PROTOCOL" auto
+  assert_equal "$CLIENT_ADDRESS" 192.0.2.15
+  if (TUNNEL_PROTOCOL='quic --extra'; collect_configuration </dev/null) >"${TEST_ROOT}/error" 2>&1; then
+    fail 'invalid tunnel protocol accepted'
+  fi
+  if (CLIENT_ADDRESS='192.0.2.256'; collect_configuration </dev/null) >"${TEST_ROOT}/error" 2>&1; then
+    fail 'invalid client address accepted'
+  fi
+  CLIENT_ADDRESS=$PUBLIC_DOMAIN
+  collect_configuration </dev/null
+  assert_equal "$CLIENT_ADDRESS" ''
 }
 
 mock_listener_audit() {
@@ -964,6 +994,7 @@ test_vless_output_contract() {
   local profile
   for profile in vless-xhttp vless-xhttp-encryption; do
     PROXY_MODE=$profile
+    CLIENT_ADDRESS=192.0.2.15
     collect_configuration </dev/null
     if [[ $profile == vless-xhttp-encryption ]]; then set_fixture_keys; fi
     render_core_configuration "${TEST_ROOT}/rendered.json"
@@ -980,13 +1011,18 @@ const [linkFile, configFile, profile] = process.argv.slice(2);
 const uri = fs.readFileSync(linkFile, 'utf8').trim(), link = new URL(uri);
 const config = JSON.parse(fs.readFileSync(configFile, 'utf8')), inbound = config.inbounds[0];
 assert.equal(link.protocol, 'vless:'); assert.equal(link.port, '443');
-assert.equal(link.hostname, 'edge.example.com'); assert.equal(link.username, inbound.settings.clients[0].id);
+assert.equal(link.hostname, '192.0.2.15'); assert.equal(link.username, inbound.settings.clients[0].id);
+assert.equal(link.searchParams.get('host'), 'edge.example.com');
+assert.equal(link.searchParams.get('sni'), 'edge.example.com');
 assert.equal(link.searchParams.get('path'), inbound.streamSettings.xhttpSettings.path);
-assert.equal(link.searchParams.get('type'), 'xhttp'); assert.equal(link.searchParams.get('mode'), 'packet-up');
+const encrypted = profile.endsWith('-encryption');
+const mode = encrypted ? 'auto' : 'packet-up';
+assert.equal(link.searchParams.get('type'), 'xhttp'); assert.equal(link.searchParams.get('mode'), mode);
+assert.equal(inbound.streamSettings.xhttpSettings.mode, mode);
+assert.equal(inbound.streamSettings.xhttpSettings.extra.noSSEHeader, !encrypted);
 assert.equal(link.searchParams.get('security'), 'tls'); assert.equal(inbound.listen, '127.0.0.1');
 assert.equal(inbound.protocol, 'vless'); assert.equal(inbound.streamSettings.security, 'none');
 assert.equal(link.searchParams.has('flow'), false);
-const encrypted = profile.endsWith('-encryption');
 assert.equal(inbound.settings.decryption !== 'none', encrypted);
 assert.equal(link.searchParams.get('encryption') !== 'none', encrypted);
 assert.ok(!uri.includes('test-only-token'));
@@ -1593,7 +1629,7 @@ for test in test_first_install test_repeat_install test_explicit_values test_inv
   test_choose_port_free test_choose_port_failure test_choose_port_exhausted \
   test_large_cloudflared_help test_broken_cloudflared test_cloudflared_arch_dispatch \
   test_cloudflared_official_install test_cloudflared_checksum_failure \
-  test_tunnel_metrics_private test_tunnel_core_independent \
+  test_tunnel_metrics_private test_tunnel_core_independent test_tunnel_settings_reinstall \
   test_listener_audit_loopback test_listener_audit_exposure test_listener_audit_direct \
   test_listener_audit_unrelated test_listener_audit_unavailable test_websocket_upgrade \
   test_http_only_fails test_forged_accept_fails test_curl_failure_fails \

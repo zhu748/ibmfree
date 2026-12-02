@@ -42,6 +42,8 @@ COLOR_CYAN='\033[0;36m'
 COLOR_RESET='\033[0m'
 
 PUBLIC_DOMAIN="${PUBLIC_DOMAIN:-}"
+CLIENT_ADDRESS="${CLIENT_ADDRESS:-}"
+TUNNEL_PROTOCOL="${TUNNEL_PROTOCOL:-}"
 REQUESTED_DEPLOY_MODE="${DEPLOY_MODE:-}"
 REQUESTED_ORIGIN_PORT="${ORIGIN_PORT:-}"
 DEPLOY_MODE="${DEPLOY_MODE:-tunnel}"
@@ -268,6 +270,17 @@ validate_domain() {
   [[ $1 =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]
 }
 
+validate_client_address() {
+  local octet
+  local -a octets
+  validate_domain "$1" && return 0
+  [[ $1 =~ ^((0|[1-9][0-9]{0,2})\.){3}(0|[1-9][0-9]{0,2})$ ]] || return 1
+  IFS=. read -r -a octets <<<"$1"
+  for octet in "${octets[@]}"; do
+    ((octet <= 255)) || return 1
+  done
+}
+
 validate_port() {
   [[ $1 =~ ^[0-9]{4,5}$ ]] && ((10#$1 >= 1024 && 10#$1 <= 65535))
 }
@@ -431,8 +444,9 @@ ensure_cloudflared() {
 
   [[ $CLOUDFLARED_BIN =~ ^/[A-Za-z0-9_./-]+$ ]] || die "cloudflared 路径包含不安全字符。"
   [[ -x $CLOUDFLARED_BIN ]] || die "cloudflared 不存在或不可执行: ${CLOUDFLARED_BIN}"
-  help_output=$("$CLOUDFLARED_BIN" tunnel --no-autoupdate --metrics 127.0.0.1:0 run --help 2>&1) || \
-    die "cloudflared 参数检查失败，请检查二进制架构、文件权限和 --metrics 支持。"
+  help_output=$("$CLOUDFLARED_BIN" tunnel --no-autoupdate --metrics 127.0.0.1:0 \
+    --edge-ip-version auto --protocol "${TUNNEL_PROTOCOL:-http2}" run --help 2>&1) || \
+    die "cloudflared 参数检查失败，请检查二进制架构、文件权限和隧道选项支持。"
   [[ $help_output == *"--token-file"* ]] || \
     die "当前 cloudflared 版本不支持 --token-file，请升级。"
 }
@@ -592,6 +606,22 @@ collect_configuration() {
   read_value DEPLOY_MODE "部署模式（tunnel/direct）" "tunnel"
   DEPLOY_MODE=${DEPLOY_MODE,,}
   [[ $DEPLOY_MODE == "tunnel" || $DEPLOY_MODE == "direct" ]] || die "部署模式只能是 tunnel 或 direct。"
+  if [[ $DEPLOY_MODE == tunnel ]]; then
+    TUNNEL_PROTOCOL=${TUNNEL_PROTOCOL:-$(read_json_string "$STATE_PATH" tunnel_protocol)}
+    TUNNEL_PROTOCOL=${TUNNEL_PROTOCOL:-http2}
+    case $TUNNEL_PROTOCOL in
+      http2 | quic | auto) ;;
+      *) die "TUNNEL_PROTOCOL 只能是 http2、quic 或 auto。" ;;
+    esac
+    CLIENT_ADDRESS=${CLIENT_ADDRESS:-$(read_json_string "$STATE_PATH" client_address)}
+    if [[ -n $CLIENT_ADDRESS ]]; then
+      validate_client_address "$CLIENT_ADDRESS" || die "CLIENT_ADDRESS 必须是域名或 IPv4 地址。"
+      [[ $CLIENT_ADDRESS != "$PUBLIC_DOMAIN" ]] || CLIENT_ADDRESS=""
+    fi
+  else
+    TUNNEL_PROTOCOL=""
+    CLIENT_ADDRESS=""
+  fi
 
   if [[ -z "$WS_PATH" ]]; then
     WS_PATH="/$(random_hex 12)/$(random_hex 16)"
@@ -907,10 +937,12 @@ render_file() {
   local destination=$2
   local location_template="${TEMPLATE_DIR}/nginx-ws-location.conf.tpl"
   local core_args="run -c"
+  local no_sse_header=true
   if [[ $PROXY_MODE != vmess-ws ]]; then
     location_template="${TEMPLATE_DIR}/nginx-xhttp-location.conf.tpl"
     core_args="run -config"
   fi
+  [[ $PROXY_MODE != vless-xhttp-encryption ]] || no_sse_header=false
 
   awk -v fragment="$location_template" '
     /\{\{PROXY_LOCATION\}\}/ {
@@ -932,9 +964,12 @@ render_file() {
     -e "s|{{SING_BOX_BIN}}|${SING_BOX_BIN}|g" \
     -e "s|{{CORE_EXEC_ARGS}}|${core_args}|g" \
     -e "s|{{VLESS_DECRYPTION}}|${VLESS_DECRYPTION}|g" \
+    -e "s|{{XHTTP_MODE}}|$(vless_xhttp_mode)|g" \
+    -e "s|{{XHTTP_NO_SSE_HEADER}}|${no_sse_header}|g" \
     -e "s|{{CONFIG_PATH}}|${CONFIG_PATH}|g" \
     -e "s|{{MANAGER_DIR}}|${MANAGER_DIR}|g" \
     -e "s|{{CLOUDFLARED_BIN}}|${CLOUDFLARED_BIN}|g" \
+    -e "s|{{TUNNEL_PROTOCOL}}|${TUNNEL_PROTOCOL:-http2}|g" \
     -e "s|{{TOKEN_FILE}}|${TOKEN_PATH}|g" \
     -e "s|{{SITE_NONCE}}|${SITE_NONCE}|g" \
     -e "s|{{SITE_HUE}}|${SITE_HUE}|g" \
@@ -1004,8 +1039,8 @@ write_configuration() {
   install_managed_file root root 0644 "$rendered_site" "${SITE_ROOT}/index.html"
   install_managed_file root root 0644 "$rendered_service" "${SYSTEMD_DIR}/${SERVICE_NAME}.service"
 
-  printf '{"proxy_mode":"%s","deploy_mode":"%s","public_domain":"%s","origin_port":%s}\n' \
-    "$PROXY_MODE" "$DEPLOY_MODE" "$PUBLIC_DOMAIN" "$ORIGIN_PORT" >"${TEMP_DIR}/install-state.json"
+  printf '{"proxy_mode":"%s","deploy_mode":"%s","public_domain":"%s","origin_port":%s,"tunnel_protocol":"%s","client_address":"%s"}\n' \
+    "$PROXY_MODE" "$DEPLOY_MODE" "$PUBLIC_DOMAIN" "$ORIGIN_PORT" "$TUNNEL_PROTOCOL" "$CLIENT_ADDRESS" >"${TEMP_DIR}/install-state.json"
   backup_file "$STATE_PATH"
   install_managed_file root root 0600 "${TEMP_DIR}/install-state.json" "$STATE_PATH"
 
@@ -1056,18 +1091,22 @@ install_management() {
   install_managed_file root root 0755 "$rendered_command" "$COMMAND_PATH"
 }
 
+vless_xhttp_mode() {
+  if [[ $PROXY_MODE == vless-xhttp-encryption ]]; then printf auto; else printf packet-up; fi
+}
+
 write_client_link() {
-  local client_json encoded_link client_uri
+  local client_json encoded_link client_uri address=${CLIENT_ADDRESS:-$PUBLIC_DOMAIN}
 
   if [[ $PROXY_MODE == vmess-ws ]]; then
     client_json=$(printf \
     '{"v":"2","ps":"%s","add":"%s","port":"443","id":"%s","aid":"0","scy":"auto","net":"ws","type":"none","host":"%s","path":"%s","tls":"tls","sni":"%s","fp":"chrome"}' \
-    "$PUBLIC_DOMAIN" "$PUBLIC_DOMAIN" "$CUSTOM_UUID" "$PUBLIC_DOMAIN" "$WS_PATH" "$PUBLIC_DOMAIN")
+    "$PUBLIC_DOMAIN" "$address" "$CUSTOM_UUID" "$PUBLIC_DOMAIN" "$WS_PATH" "$PUBLIC_DOMAIN")
     encoded_link=$(printf '%s' "$client_json" | base64 | tr -d '\r\n')
     client_uri="vmess://${encoded_link}"
   else
     # All values are validated ASCII. Encode slashes in the path for URI clients.
-    client_uri="vless://${CUSTOM_UUID}@${PUBLIC_DOMAIN}:443?encryption=${VLESS_ENCRYPTION}&security=tls&sni=${PUBLIC_DOMAIN}&fp=chrome&type=xhttp&host=${PUBLIC_DOMAIN}&path=${WS_PATH//\//%2F}&mode=packet-up#${PUBLIC_DOMAIN}"
+    client_uri="vless://${CUSTOM_UUID}@${address}:443?encryption=${VLESS_ENCRYPTION}&security=tls&sni=${PUBLIC_DOMAIN}&fp=chrome&type=xhttp&host=${PUBLIC_DOMAIN}&path=${WS_PATH//\//%2F}&mode=$(vless_xhttp_mode)#${PUBLIC_DOMAIN}"
   fi
   backup_file "$CLIENT_PATH"
   printf '%s\n' "$client_uri" | install_managed_file root root 0600 /dev/stdin "$CLIENT_PATH"
@@ -1229,6 +1268,7 @@ show_summary() {
   cat "$CLIENT_PATH"
 
   if [[ $DEPLOY_MODE == "tunnel" ]]; then
+    printf '  Tunnel 传输: %s\n' "$TUNNEL_PROTOCOL"
     warn "请确认 Cloudflare Tunnel 的 Published application 指向 http://127.0.0.1:${ORIGIN_PORT}。"
   else
     warn "direct 模式请确保域名已解析到本机，并仅开放必要的 443/TCP 入站。"

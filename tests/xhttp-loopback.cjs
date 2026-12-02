@@ -110,6 +110,7 @@ async function startClient(mode, originPort, variant) {
   if (variant === 'wrong-uuid') user.id = '22222222-2222-4222-8222-222222222222';
   if (variant === 'wrong-path') outbound.streamSettings.xhttpSettings.path += '/incorrect';
   if (variant === 'wrong-host') outbound.streamSettings.xhttpSettings.host = 'unknown.example.com';
+  if (variant === 'legacy-packet-up') outbound.streamSettings.xhttpSettings.mode = 'packet-up';
   if (variant === 'wrong-encryption') {
     const parts = user.encryption.split('.');
     parts[3] = (parts[3][0] === 'A' ? 'B' : 'A') + parts[3].slice(1);
@@ -178,6 +179,11 @@ async function checkMode(mode, originPort) {
     assert.equal(targetHits - hitsBefore, 3, 'requests bypassed or retried the target');
     assert.equal(uploadedBytes - bytesBefore, payload.length, 'upload did not arrive intact');
     await stop(client.child);
+    if (profile.endsWith('-encryption')) {
+      client = await startClient(mode, originPort, 'legacy-packet-up');
+      await transfer(client.port, `${mode}-legacy-packet-up`, true);
+      await stop(client.child);
+    }
     for (const variant of ['wrong-uuid', 'wrong-path', 'wrong-host',
       ...(profile.endsWith('-encryption') ? ['wrong-encryption'] : [])]) {
       client = await startClient(mode, originPort, variant);
@@ -268,7 +274,7 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
       assert.equal(link.protocol, 'vless:');
       assert.equal(link.searchParams.get('security'), 'tls');
       assert.equal(link.searchParams.get('type'), 'xhttp');
-      assert.equal(link.searchParams.get('mode'), 'packet-up');
+      assert.equal(link.searchParams.get('mode'), profile.endsWith('-encryption') ? 'auto' : 'packet-up');
       const server = JSON.parse(fs.readFileSync(path.join(root, 'config/config.json'), 'utf8')).inbounds[0];
       assert.equal(link.username, server.settings.clients[0].id);
       assert.equal(link.searchParams.get('path'), server.streamSettings.xhttpSettings.path);

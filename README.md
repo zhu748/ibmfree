@@ -12,7 +12,7 @@
 
 首次安装默认选 1；重复安装默认保留已有方案。每次只部署选中的一种，不同时开放三个入站。也可以通过 `PROXY_MODE=1/2/3` 或表中的名称跳过选择提示。VLESS 方案要求客户端支持 XHTTP；方案 3 还要求支持 VLESS Encryption，普通 VLESS 支持不代表这两项都支持。
 
-XHTTP 固定使用 `packet-up`，Nginx 关闭请求和响应缓冲、允许随机路径下的会话/序号子路径。Xray 的 `noSSEHeader` 开启；不依赖 Tunnel 公网域名的 gRPC 支持。这里的 TLS 由 Cloudflare（Tunnel 模式）或 Nginx（Direct 模式）提供，核心在回环地址接收 HTTP。
+方案 2 使用 `packet-up` 并关闭 SSE 响应头。方案 3 使用 `auto` 并恢复 Xray 默认的 SSE 响应头。普通 TLS 下，固定版本的 Xray 客户端仍会选择 `packet-up`。原有方案 3 的 `packet-up` 链接在域名、路径、UUID 和密钥保持一致时可以继续使用。Nginx 对 XHTTP 关闭请求和响应缓冲，TLS 由 Cloudflare（Tunnel 模式）或 Nginx（Direct 模式）提供。
 
 方案 3 使用固定版本 `xray vlessenc` 生成的密钥。`vlessenc` 输出两组认证，默认取第一组 X25519 认证（`VLESS_AUTH=x25519`，客户端链接较短）；设置 `VLESS_AUTH=mlkem768` 时取第二组，认证层也使用 ML-KEM-768，为完整后量子认证，代价是客户端链接约 1800 字符，导入时必须完整复制。两组的临时密钥交换都使用 ML-KEM，都能防止已录流量被未来量子计算机解密，区别只在认证层是否抗量子。两种认证不能混用；重装时未设置 `VLESS_AUTH` 会沿用现有密钥的认证形态（交互安装提示选 1/2，回车沿用现有形态），显式传入或交互选择不一致的形态则停止安装；更换认证形态请先卸载再重装。客户端链接只包含客户端加密参数，服务端密钥另存于 root-only 的 `/etc/edge-router/vless-keys.json`，备份时请连同核心配置一起保存。重复安装、或切换到其他方案再切回来时复用这组密钥；已有加密配置丢失密钥文件时停止安装，避免静默生成新密钥使旧客户端失效。
 
@@ -45,6 +45,8 @@ http://127.0.0.1:8001
 ```
 
 安装器会把 Tunnel Token 保存为仅服务账户可读的文件，并通过 `--token-file` 启动，Token 不会出现在进程参数中。
+
+Tunnel 默认使用 HTTP/2，边缘 IP 版本自动选择。安装时可用 `TUNNEL_PROTOCOL=quic` 或 `TUNNEL_PROTOCOL=auto` 改变隧道传输。若要测试另一个 Cloudflare 入口，可指定 `CLIENT_ADDRESS` 生成客户端链接。它只改变客户端连接地址，TLS SNI 和 HTTP Host 仍使用公网域名。已有部署可从更新后的源码目录运行 `sudo bash install.sh --manage install 3`，沿用已有的 Tunnel Token 和方案 3 密钥。设置了自定义入口后，重新导入输出的链接即可测试该入口。
 
 cloudflared 的 metrics／诊断服务显式绑定 `127.0.0.1:0`（由系统分配本地空闲端口），不依赖构建版本的默认监听地址，也不占用 8001。它只供本机诊断使用，不应在 Cloudflare Published application 或 Nginx 中另行公开。
 
@@ -133,6 +135,8 @@ sudo PUBLIC_DOMAIN=edge.example.com \
 | `VLESS_AUTH` | `x25519` | 仅方案 3：`x25519`（默认，链接短）或 `mlkem768`/`pq`（ML-KEM-768 完整后量子认证，链接约 1800 字符）；交互安装时提示选 1（短链接）/2（长链接），回车沿用现有形态 |
 | `WS_PATH` | 两段完全随机路径 | WS/XHTTP 共用的路径变量，保留旧名称 |
 | `ORIGIN_PORT` | `8001` | Tunnel 模式的本地 Nginx 端口 |
+| `TUNNEL_PROTOCOL` | 已保存值，否则 `http2` | Tunnel 模式使用 `http2`、`quic` 或 `auto` |
+| `CLIENT_ADDRESS` | 已保存值，否则公网域名 | Tunnel 客户端连接的域名或 IPv4 地址，设置为公网域名可取消覆盖 |
 | `SING_BOX_PORT` | 随机空闲端口 | 所选核心的回环监听端口，保留旧名称 |
 | `SITE_INDEX_FILE` | 自动生成 | 可选的自备静态首页文件，不会增加交互问题 |
 

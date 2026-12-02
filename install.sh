@@ -1236,7 +1236,6 @@ show_summary() {
   cat "$CLIENT_PATH"
 
   if [[ $DEPLOY_MODE == "tunnel" ]]; then
-    printf '  Tunnel 传输: %s\n' "$TUNNEL_PROTOCOL"
     warn "请确认 Cloudflare Tunnel 的 Published application 指向 http://127.0.0.1:${ORIGIN_PORT}。"
   else
     warn "direct 模式请确保域名已解析到本机，并仅开放必要的 443/TCP 入站。"
